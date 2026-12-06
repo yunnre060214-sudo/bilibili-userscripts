@@ -151,14 +151,14 @@ test('stable releases keep each public and migration userscript aligned', () => 
   const legacyForge = source('make-bilibili-great-again-promax');
   const exporterCode = source('bilibili-comment-thread-exporter');
 
-  for (const [code, version] of [[primaryEcho, '1.0.1'], [legacyEcho, '1.0.1'], [primaryForge, '1.0.0'], [legacyForge, '1.0.0'], [exporterCode, '1.3.2']]) {
+  for (const [code, version] of [[primaryEcho, '1.0.1'], [legacyEcho, '1.0.1'], [primaryForge, '1.0.0'], [legacyForge, '1.0.0'], [exporterCode, '1.3.3']]) {
     assert.equal(code.match(/^\/\/ @version\s+([^\s]+)$/m)?.[1], version);
   }
 
   assert.equal(legacyEcho, primaryEcho);
   assert.equal(legacyForge, primaryForge);
   assert.match(primaryForge, /version:\s*'1\.0\.0'/);
-  assert.match(exporterCode, /version:\s*"1\.3\.2"/);
+  assert.match(exporterCode, /version:\s*"1\.3\.3"/);
 });
 
 test('README declares current product versions and preserves the first stable baseline', () => {
@@ -166,7 +166,7 @@ test('README declares current product versions and preserves the first stable ba
 
   assert.match(readme, /BiliForge \*\*1\.0\.0\*\*/);
   assert.match(readme, /BiliEcho \*\*1\.0\.1\*\*/);
-  assert.match(readme, /评论楼层导出器 \*\*1\.3\.2\*\*/);
+  assert.match(readme, /评论楼层导出器 \*\*1\.3\.3\*\*/);
   assert.match(readme, /1\.0\.0 是三个脚本共同的首个正式稳定基线/);
 });
 
@@ -185,7 +185,7 @@ test('README exporter version matches the userscript header', () => {
 
 test('stable exporter keeps the event-driven architecture and no legacy scanners', () => {
   const code = source('bilibili-comment-thread-exporter');
-  assert.match(code, /@version\s+1\.3\.2/);
+  assert.match(code, /@version\s+1\.3\.3/);
   assert.doesNotMatch(code, /function\s+patchFetch\b/);
   assert.doesNotMatch(code, /function\s+patchXhr\b/);
   assert.doesNotMatch(code, /function\s+observePage\b/);
@@ -290,9 +290,11 @@ function exporterDownloadHarness(withGmDownload = true, handler = 'Tampermonkey'
     get latestToast() { return toasts.findLast(toast => toast.isConnected)?.textContent; },
     get timerDelays() { return timers.filter(timer => !timer.cancelled).map(timer => timer.delay); },
     fireTimer(delay) { timers.find(timer => timer.delay === delay && !timer.cancelled)?.callback(); },
+    clickClose() { toasts.findLast(item => item.isConnected)?.children.find(el => el.textContent === '关闭')?.click(); },
     clickSave() {
       const toast = toasts.findLast(item => item.isConnected);
-      const button = toast?.children?.find(child => child.tagName === 'BUTTON');
+      const button = toast?.children?.find(child => child.tagName === 'A' && child.textContent === '保存文件');
+      assert.equal(button?.href, 'blob:test');
       assert.ok(button, 'fallback toast must offer a save button');
       button.click();
     },
@@ -382,8 +384,11 @@ test('native, disabled and unknown download modes require a manual save', async 
     assert.doesNotMatch(harness.latestToast, /已导出/);
     harness.clickSave();
     assert.equal(harness.anchorClicks, 1);
-    assert.ok(harness.timerDelays.includes(120000));
+    assert.ok(!harness.timerDelays.includes(120000), "the visible link must stay reusable");
     assert.doesNotMatch(harness.latestToast, /已导出/);
+    harness.clickClose();
+    assert.ok(harness.timerDelays.includes(120000));
+    assert.equal(harness.latestToast, undefined);
   }
 });
 
@@ -694,7 +699,7 @@ test('exporter paginates, deduplicates and flattens replies', async () => {
     seedReply: reply('3', '2'),
   });
 
-  assert.equal(result.exporter.version, '1.3.2');
+  assert.equal(result.exporter.version, '1.3.3');
   assert.equal(result.exporter.duplicateReplyCount, 1);
   assert.equal(result.exporter.complete, true);
   assert.equal(result.exporter.expectedReplyCount, 4);

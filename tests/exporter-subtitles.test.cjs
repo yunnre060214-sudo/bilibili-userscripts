@@ -337,7 +337,8 @@ function setupFullScript(t, {
   window.URL.createObjectURL = blob => { const url = `blob:local/${blobs.size}`; blobs.set(url, blob); return url; };
   window.URL.revokeObjectURL = url => blobs.delete(url);
   window.HTMLAnchorElement.prototype.click = function () {
-    downloads.push({ name: this.download, blob: blobs.get(this.href) });
+    const ok = this.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    if (ok) downloads.push({ name: this.download, blob: blobs.get(this.href) });
   };
   const root = {
     rpid_str: '1', root_str: '0', parent_str: '0', oid_str: '123', type: 1,
@@ -475,7 +476,8 @@ test('native download mode saves the prepared file only after clicking Save', as
   assert.equal(setup.downloads.length, 0);
   const toast = setup.window.document.getElementById('bce-thread-exporter-toast');
   assert.doesNotMatch(toast.textContent, /已导出/);
-  const save = [...toast.querySelectorAll('button')].find(button => button.textContent === '保存文件');
+  const save = toast.querySelector('a[download]');
+  assert.equal(save?.textContent, '保存文件');
   assert.ok(save);
   save.click();
   assert.equal(setup.downloads.length, 1);
@@ -567,4 +569,44 @@ test('reopening the same menu refreshes late titles and reuses the toast node', 
   assert.match(setup.downloads.at(-1).name, /^晚加载的真实标题-rpid-1\.md$/);
   assert.match(result, /^# 晚加载的真实标题\n/);
   assert.equal(setup.window.document.getElementById('bce-thread-exporter-toast'), toast);
+});
+
+test('manual system save handles cancellation, write errors and retries without refetching or copying', async t => {
+  const s = setupFullScript(t, {downloadMode:'native'}), {window:w} = s, all=[];
+  let attempt=0, aborted=0, closed=0, bytes, expectedName, resolveClose;
+  w.showSaveFilePicker = async ({suggestedName}) => {
+    expectedName=suggestedName;
+    if(++attempt===1) throw new w.DOMException('cancel', 'AbortError');
+    if(attempt===2) throw new w.DOMException('failure', 'NotAllowedError');
+    return {createWritable:async()=>({
+      async write(blob) { if(attempt===3) throw Error('full'); bytes=await blob.text() },
+      async close() {closed++; await new Promise(resolve=>resolveClose=resolve)},
+      async abort() {aborted++}
+    })};
+  };
+  await s.clickAction('download-md');
+  const count=s.requests.length;
+  const toast=w.document.getElementById('bce-thread-exporter-toast');
+  const btn=[...toast.querySelectorAll('button')].find(b=>b.textContent==='保存文件');
+  const anchor=toast.querySelector('a[download]');
+  assert.ok(btn); assert.ok(anchor); assert.equal(anchor.textContent,'浏览器下载');
+  for(const rx of [/已取消保存/,/NotAllowedError/,/未能保存/]) {
+    btn.click(); await new Promise(r=>setImmediate(r)); assert.match(toast.textContent,rx); assert.equal(btn.disabled,false); assert.doesNotMatch(toast.textContent,/已保存 Markdown 文件/);
+  }
+  assert.equal(aborted,1); assert.equal(closed,0);
+  btn.click(); btn.click(); await new Promise(r=>setImmediate(r));
+  assert.equal(attempt,4); assert.equal(closed,1); assert.equal(btn.disabled,true);
+  assert.doesNotMatch(toast.textContent,/已保存 Markdown 文件/);
+  resolveClose(); await new Promise(r=>setImmediate(r));
+  assert.equal(btn.disabled,false); assert.match(toast.textContent,/已保存 Markdown 文件/);
+  assert.match(expectedName,/\.md$/); assert.match(bytes,/根评论正文/); assert.match(bytes,/原视频第二集字幕/);assert.equal(s.downloads.length,0);assert.equal(s.copies.length,0);assert.equal(s.requests.length,count);
+});
+
+test('native download fallback is a visible persistent real link with uncancelled user default',async t=>{
+  const s=setupFullScript(t,{downloadMode:'native'}); await s.clickAction('download-md');
+  const d=s.window.document; const toast=d.getElementById('bce-thread-exporter-toast');
+  const a=toast.querySelector('a[download]'); assert.ok(a.isConnected);
+  assert.match(a.download,/\.md$/);assert.match(a.href,/^blob:/);assert.equal(a.textContent,'保存文件');assert.equal(a.style.pointerEvents,'auto');
+  a.click();a.click();assert.equal(s.downloads.length,2);assert.equal(a.isConnected,true);
+  [...toast.querySelectorAll('button')].find(b=>b.textContent==='关闭').click();assert.equal(toast.isConnected,false);
 });

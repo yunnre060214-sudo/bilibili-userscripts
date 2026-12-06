@@ -2,7 +2,7 @@
 // @name         Bilibili Comment Thread Exporter
 // @name:zh-CN   B站评论楼层导出器
 // @namespace    https://space.bilibili.com/1937432404
-// @version      1.3.2
+// @version      1.3.3
 // @updateURL    https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/refs/heads/main/bilibili-comment-thread-exporter.user.js
 // @downloadURL  https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/refs/heads/main/bilibili-comment-thread-exporter.user.js
 // @description  Download video subtitles and a complete Bilibili comment thread together as Markdown from the native three-dot menu.
@@ -30,7 +30,7 @@
 
   const META = Object.freeze({
     id: "bce-thread-exporter",
-    version: "1.3.2",
+    version: "1.3.3",
     installGuard: "__bceCommentExporterV1Installed",
   });
 
@@ -109,7 +109,7 @@
       nextTaskId: 0,
       itemTasks: new WeakMap(),
     },
-    ui: { toastTimer: 0 },
+    ui: { toastTimer: 0, releaseSaveLink: null },
   };
 
   const dependencies = {
@@ -2073,10 +2073,10 @@
         return {};
       } catch (error) {
         throwIfCancelled(task);
-        return { message: error.message, save: () => saveBrowserFile(fileName, blob) };
+        return { message: error.message, save: { fileName, blob } };
       }
     }
-    return { message: "等待手动保存", save: () => saveBrowserFile(fileName, blob) };
+    return { message: "等待手动保存", save: { fileName, blob } };
   }
 
   function downloadWithManager(fileName, blob, task) {
@@ -2129,19 +2129,64 @@
     });
   }
 
-  function saveBrowserFile(fileName, blob) {
-    // Only call from the Save button's click handler, within the user gesture.
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
+  function releaseSaveLink() {
+    runtime.ui.releaseSaveLink?.();
+    runtime.ui.releaseSaveLink = null;
+  }
+
+  function appendManualSave(toast, text, { fileName, blob }) {
+    // A trusted click on a real download link does not depend on a synthetic click.
+    const canPick = typeof window.showSaveFilePicker === "function";
+    let link = null;
     try {
-      link.click();
-    } finally {
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), BROWSER_DOWNLOAD_URL_TTL_MS);
+      const url = URL.createObjectURL(blob);
+      runtime.ui.releaseSaveLink = () => {
+        // Don't revoke while the browser is still consuming a recently followed link.
+        window.setTimeout(() => URL.revokeObjectURL(url), BROWSER_DOWNLOAD_URL_TTL_MS);
+      };
+      link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      link.textContent = canPick ? "浏览器下载" : "保存文件";
+      link.style.cssText = "pointer-events:auto;display:inline-block;margin-left:10px;padding:4px 8px;background:#fff;color:#222;border-radius:4px;text-decoration:underline;cursor:pointer";
+      link.addEventListener("click", (event) => {
+        event.stopPropagation(); // Keep the genuine link's native default action.
+        text.textContent = "已向浏览器发出保存请求，请查看下载记录；也可右键链接另存为。";
+      });
+    } catch (_) {
+      text.textContent = canPick ? "浏览器下载链接不可用，请点击“保存文件”。" : "无法创建文件链接，请检查浏览器文件保存权限。";
     }
+    if (canPick) {
+      const saveButton = appendToastButton(toast, "保存文件", async () => {
+        if (saveButton.disabled) return;
+        saveButton.disabled = true;
+        let handle;
+        let stream;
+        try {
+          // Invoke the system picker in the original user gesture, before any await.
+          handle = await window.showSaveFilePicker({ suggestedName: fileName });
+          stream = await handle.createWritable();
+          await stream.write(blob);
+          await stream.close();
+          text.textContent = "已保存 Markdown 文件。";
+        } catch (error) {
+          if (stream) { try { await stream.abort(); } catch (_) { /* already closed */ } }
+          if (!handle && error?.name === "AbortError") {
+            text.textContent = "已取消保存，文件仍可重试。";
+          } else {
+            const reason = String(error?.name || "保存失败");
+            text.textContent = link ? `未能保存（${reason}）。可重试或点击“浏览器下载”。` : `未能保存（${reason}），请重试。`;
+          }
+        } finally {
+          saveButton.disabled = false;
+        }
+      });
+    }
+    if (link) toast.appendChild(link);
+    appendToastButton(toast, "关闭", () => {
+      releaseSaveLink();
+      toast.remove();
+    });
   }
 
   function formatDownloadError(info) {
@@ -2213,23 +2258,14 @@
 
     if (runtime.ui.toastTimer) clearTimeout(runtime.ui.toastTimer);
     runtime.ui.toastTimer = 0;
+    releaseSaveLink();
     const toast = document.getElementById(`${META.id}-toast`) || document.createElement("div");
     toast.id = `${META.id}-toast`;
     toast.textContent = "";
     const text = document.createElement("span");
     text.textContent = String(message || "");
     toast.appendChild(text);
-    if (typeof save === "function") {
-      appendToastButton(toast, "保存文件", () => {
-        try {
-          save();
-          text.textContent = "已向浏览器发出保存请求，请查看下载记录。";
-        } catch (_) {
-          text.textContent = "无法发起保存，请重试。";
-        }
-      });
-      appendToastButton(toast, "关闭", () => toast.remove());
-    }
+    if (save) appendManualSave(toast, text, save);
     toast.style.cssText = [
       "position:fixed",
       "z-index:2147483647",
@@ -2242,11 +2278,11 @@
       "font:13px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,sans-serif",
       "color:#fff",
       `background:${getToastBackground(kind)}`,
-      "pointer-events:none",
+      save ? "pointer-events:auto" : "pointer-events:none",
     ].join(";");
 
     if (!toast.isConnected) document.body.appendChild(toast);
-    if (typeof save === "function") return;
+    if (save) return;
     runtime.ui.toastTimer = window.setTimeout(() => {
       if (toast.isConnected) toast.remove();
     }, toastDuration(kind));
@@ -2273,6 +2309,7 @@
       action();
     });
     toast.appendChild(button);
+    return button;
   }
 
   function toastDuration(kind) {

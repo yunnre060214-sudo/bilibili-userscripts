@@ -203,6 +203,14 @@ const assert = require('node:assert/strict');
     assert.equal(await evaluateExporter(`document.querySelector('bili-comments').shadowRoot
       .querySelector('bili-comment-renderer').shadowRoot
       .querySelector('bili-comment-action-buttons-renderer').data`), undefined);
+    // Keep the headless test on the native download-link path. Cancel
+    // simulated link clicks so the previous synthetic-click fallback fails.
+    await evaluateExporter('window.showSaveFilePicker = undefined;');
+    await page.evaluate(() => document.addEventListener('click', event => {
+      if (!event.isTrusted && event.target instanceof Element && event.target.closest('a[download]')) {
+        event.preventDefault();
+      }
+    }, true));
     await evaluateExporter(exporterSource);
 
     await page.locator('bili-comment-action-buttons-renderer button').click();
@@ -216,7 +224,7 @@ const assert = require('node:assert/strict');
     const toast = page.locator('#bce-thread-exporter-toast');
     const downloadItem = page.locator('bili-comment-menu [data-bce-action="download-md"]');
     await downloadItem.click();
-    const saveButton = toast.getByRole('button', { name: '保存文件' });
+    const saveButton = toast.getByRole('link', { name: '保存文件' });
     await saveButton.waitFor();
     assert.equal(downloadsStarted, 0, 'fallback waits for the user to click Save');
     const downloadPromise = page.waitForEvent('download');

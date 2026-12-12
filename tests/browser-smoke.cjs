@@ -211,6 +211,7 @@ const assert = require('node:assert/strict');
         event.preventDefault();
       }
     }, true));
+    await evaluateExporter('window.actions = new Map(); window.GM_registerMenuCommand = (name, fn) => { actions.set(name, fn); };');
     await evaluateExporter(exporterSource);
 
     await page.locator('bili-comment-action-buttons-renderer button').click();
@@ -251,6 +252,22 @@ const assert = require('node:assert/strict');
     assert.match(copiedMarkdown, /第二集的字幕正文第一句。/);
     assert.match(copiedMarkdown, /测试回复 5/);
     assert.equal(downloadsStarted, 1);
+
+    await page.locator('bili-comment-menu [data-bce-action="copy-md"]').click({ modifiers: ['Shift'] });
+    await toast.getByText(/已复制到剪贴板.*仅评论/).waitFor();
+    const onlyComments = await page.evaluate(() => navigator.clipboard.readText());
+    assert.doesNotMatch(onlyComments, /字幕正文/);
+    assert.match(onlyComments, /测试回复 5/);
+    await evaluateExporter('void actions.get("下载当前分 P 字幕（SRT）")()');
+    await saveButton.waitFor();
+    const saved = page.waitForEvent('download');
+    await saveButton.click();
+    const subtitle = await saved;
+    assert.match(subtitle.suggestedFilename(), /-P2\.srt$/);
+    assert.match(fs.readFileSync(await subtitle.path(), 'utf8'), /00:00:02,000 --> 00:00:04,000\r\n第二集的字幕正文第二句。/);
+    await evaluateExporter('void actions.get("复制当前分 P 字幕正文")()');
+    await toast.getByText(/已复制字幕正文/).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '第二集的字幕正文第一句。 第二集的字幕正文第二句。');
 
     subtitleScenario = 'unavailable';
     await evaluateExporter('delete window.GM_xmlhttpRequest');
@@ -298,13 +315,63 @@ const assert = require('node:assert/strict');
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.waitForFunction(() => document.querySelector('.quality-item.active')?.textContent === '原画');
 
+    await page.evaluate(() => {
+      const quality = window.__BILIFORGE__.live.quality;
+      quality.setPolicy('visible');
+      window.dispatchEvent(new Event('blur'));
+    });
+    assert.equal(await page.locator('.quality-item.active').textContent(), '原画');
+    await page.evaluate(() => window.__BILIFORGE__.live.quality.setPolicy('manual'));
+    await page.locator('[data-qn="80"]').click();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    assert.equal(await page.locator('.quality-item.active').textContent(), '流畅');
     await page.screenshot({
       path: process.env.SCREENSHOT_PATH || '/tmp/bilibili-userscripts-smoke.png',
       fullPage: true,
     });
 
+    // Verify the desktop history panel against an official-style SDK with no real account.
+    await page.goto('https://live.bilibili.com/p/html/live-app-guessing-game/index.html#/history');
+    await page.evaluate(() => {
+      document.body.innerHTML = `<div id="app"><div class="content" data-v-00192e7f>
+        <article class="item-content"><div class="title-line"><span class="title">新问题</span><span class="sub">进行中</span></div></article>
+      </div></div>`;
+      window.historyReads = 0;
+      window.fetch = async (url, options) => {
+        if (options.method !== 'GET' || !String(url).includes('hsitory_user')) throw Error('unexpected endpoint');
+        window.historyReads++;
+        return Response.json({ code: 0, data: {
+          prophet_history: [5, -3].map((amount, i) => ({
+            prophet: { prophet_id: i + 1, prophet_status: 3, publish_time: Math.floor(Date.now() / 1000) - 300,
+              question: { question: '示例题目 ' + (i + 1) } },
+            my_answer: 1, smh_num_change: amount, anchor_name: ['甲主播', '乙主播'][i],
+          })),
+        } });
+      };
+    });
+    await page.addScriptTag({ path: path.join(__dirname, '..', 'bilibili-live-prophecy.user.js') });
+    await page.evaluate(() => {
+      const chunk = [[504], { 1171(module, exports) {
+        exports.Ay = {
+          getUserInfo: async () => ({ uid: 123 }), getEnvSync: () => 0,
+          Request() {}, showConfirm() {}, showToast() {},
+        };
+      } }];
+      window.webpackChunkguessing_game.push(chunk);
+      chunk[1][1171]({}, {}, () => {});
+    });
+    const archive = page.locator('.bili-prophecy-archive');
+    await archive.locator('summary').click({ timeout: 3000 });
+    await archive.locator('article').first().waitFor({ timeout: 3000 });
+    assert.equal(await archive.locator('article').count(), 2);
+    await archive.locator('input').fill('乙主播');
+    await archive.locator('select').selectOption('7');
+    assert.equal(await archive.locator('output').textContent(), '共 1 条 · 净收益 -3 硬币');
+    assert.equal(await page.evaluate(() => window.historyReads), 1);
+    await page.setViewportSize({ width: 390, height: 700 });
+    assert(await archive.evaluate(node => node.scrollWidth <= node.clientWidth), 'History controls fit narrow views');
     assert.deepEqual(errors, []);
-    console.log('PASS: three userscripts; P2 subtitle Markdown download and no-subtitle fallback; linked reply graph, native XHR, tracker response and high/low/high live switching; no page errors.');
+    console.log('PASS: video and live scripts; local history filters; P2 Markdown, SRT, subtitle copy, Shift and no-subtitle fallback; linked reply graph, native XHR, tracker response and three live quality policies; no page errors.');
   } finally {
     await browser.close();
   }

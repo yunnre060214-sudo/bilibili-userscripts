@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BiliEcho
 // @namespace    https://space.bilibili.com/1937432404
-// @version      1.0.1
+// @version      1.1.0
 // @updateURL    https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/main/biliecho.user.js
 // @downloadURL  https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/main/biliecho.user.js
 // @description  B站评论发送后自动检查无账号可见性：正常、疑似仅自己可见、疑似秒删、可疑状态。风控响应会自动降级，不误判评论状态。支持设置、取消队列、透明报告和无限次重新检测。无 AI、无 API Key。
@@ -12,6 +12,7 @@
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
+// @grant        GM_registerMenuCommand
 // @connect      api.bilibili.com
 // @license      GPL-3.0
 // @homepageURL  https://github.com/yunnre060214-sudo/bilibili-userscripts
@@ -66,6 +67,7 @@
     uiReady: false,
     lastReport: '',
     lastReply: null,
+    results: [],
     cancelVersion: 0,
     activeToken: null,
     diagnostics: null,
@@ -571,6 +573,20 @@
 
           .bfc-lite-body {
             padding: 15px 16px 16px;
+            max-height: calc(100vh - 140px);
+            overflow: auto;
+          }
+
+          #bfc-lite-results {
+            width: 100%;
+            margin: 0 0 12px;
+            padding: 7px;
+            border: 1px solid #d9dce2;
+            border-radius: 8px;
+            background: #fff;
+            color: #3d4857;
+            font: inherit;
+            font-size: 13px;
           }
 
           .bfc-lite-status {
@@ -826,9 +842,13 @@
           className: 'bfc-lite-actions',
           children: [settingsButton, cancelButton, recheckButton, copyButton, okButton],
         });
+        const results = createElement('select', {
+          id: 'bfc-lite-results', hidden: true, attrs: { 'aria-label': '本页最近检测结果' },
+        });
+        results.addEventListener('change', () => viewResult(results.value));
         const body = createElement('div', {
           className: 'bfc-lite-body',
-          children: [status, comment, barWrap, steps, settingsPanel, actions],
+          children: [results, status, comment, barWrap, steps, settingsPanel, actions],
         });
 
         card.appendChild(head);
@@ -930,10 +950,45 @@
     },
   };
 
+  function viewResult(id) {
+    if (STATE.running) return;
+    const entry = STATE.results.find(item => String(item.reply.rpid) === id);
+    if (!entry) return;
+    STATE.lastReport = entry.report;
+    STATE.lastReply = entry.reply;
+    STATE.diagnostics = entry.diagnostics;
+    UI.open(entry.display).catch(error => warn('打开检测记录失败', error));
+  }
+
+  function recordResult(display) {
+    const reply = STATE.lastReply;
+    if (!reply) return;
+    const id = String(reply.rpid);
+    STATE.results = STATE.results.filter(entry => String(entry.reply.rpid) !== id);
+    STATE.results.unshift({
+      reply, display, report: STATE.lastReport, diagnostics: STATE.diagnostics,
+      time: new Date().toLocaleTimeString(),
+    });
+    STATE.results.length = Math.min(10, STATE.results.length);
+    const select = document.getElementById('bfc-lite-results');
+    if (!select) return;
+    select.replaceChildren(...STATE.results.map(entry => createElement('option', {
+      text: [entry.time, entry.display.title, compactText(entry.display.comment, 28)].join(' · '),
+      attrs: { value: String(entry.reply.rpid) },
+    })));
+  }
+
   function updateActionButtons() {
     const queueLength = STATE.queue.length;
     const hasLastReply = Boolean(STATE.lastReply);
     const busy = STATE.running || queueLength > 0;
+    const select = document.getElementById('bfc-lite-results');
+    if (select) {
+      select.hidden = busy || STATE.results.length < 2;
+      select.value = String(STATE.lastReply?.rpid || '');
+    }
+    const copy = document.getElementById('bfc-lite-copy');
+    if (copy) copy.disabled = busy || !STATE.lastReport;
 
     UI.setCancelState({
       visible: busy,
@@ -1242,7 +1297,7 @@
 
     for (const item of replies) {
       if (!item) continue;
-      if (String(item.rpid) === target) return item;
+      if (String(item.rpid_str || item.rpid) === target) return item;
 
       const children = item.replies;
       if (Array.isArray(children)) {
@@ -1314,6 +1369,7 @@
     const diagnosticsSummary = makeDiagnosticsSummary();
     const fullExtra = [extra, diagnosticsSummary ? `【检测依据】\n${diagnosticsSummary}` : ''].filter(Boolean).join('\n\n');
     STATE.lastReport = makeReport({ title, status, comment, steps, extra: fullExtra });
+    recordResult({ title, status, comment, steps, tone, progress });
     await UI.status(status, { title, tone, comment, steps });
     updateActionButtons();
   }
@@ -1332,7 +1388,7 @@
   }
 
   function shouldConfirmResult(result) {
-    return result && result.kind !== 'ok' && result.kind !== 'unavailable';
+    return result && !['ok', 'unavailable', 'incomplete'].includes(result.kind);
   }
 
   function makeRiskControlUnavailableResult(steps) {
@@ -1382,7 +1438,7 @@
       if (STATE.diagnostics) STATE.diagnostics.retries += 1;
       latestResult = await runVisibilityProbe(reply, steps, token);
 
-      if (latestResult.kind === 'unavailable') {
+      if (['unavailable', 'incomplete'].includes(latestResult.kind)) {
         return { ...latestResult, confirmedAfterRetry: false };
       }
 
@@ -1433,7 +1489,7 @@
 
     steps.push('2. 匿名主评论未命中，使用登录态检查该评论节点。');
     await UI.status('匿名主评论未命中，继续登录态交叉检查。', { steps: steps.join('\n') });
-    const childLogin = await getChildCommentList(oid, type, rpid, 0, true, token);
+    const childLogin = await getChildCommentList(oid, type, rpid, 1, true, token);
     checkCancelled(token);
 
     if (isRiskControlResponse(childLogin)) return makeRiskControlUnavailableResult(steps);
@@ -1453,7 +1509,7 @@
 
     steps.push('3. 登录态存在，改用匿名态检查同一评论节点。');
     await UI.status('登录态可读，继续匿名态检查同一评论节点。', { steps: steps.join('\n') });
-    const childAnonymous = await getChildCommentList(oid, type, rpid, 0, false, token);
+    const childAnonymous = await getChildCommentList(oid, type, rpid, 1, false, token);
     checkCancelled(token);
 
     if (isRiskControlResponse(childAnonymous)) return makeRiskControlUnavailableResult(steps);
@@ -1482,7 +1538,9 @@
   async function scanChildPages({ oid, type, root, rpid, login, steps, token }) {
     const modeText = login ? '登录态' : '匿名态';
 
-    for (let pn = 0; pn < SETTINGS.maxReplyPages; pn += 1) {
+    const seen = new Set();
+    let expected = 0;
+    for (let pn = 1; pn <= SETTINGS.maxReplyPages; pn += 1) {
       checkCancelled(token);
       steps.push(`${modeText}扫描回复页：第 ${pn} 页。`);
       await UI.status(`${modeText}扫描回复页第 ${pn} 页。`, { steps: steps.join('\n') });
@@ -1503,19 +1561,37 @@
       }
 
       const replies = getReplies(resp);
-      if (!replies || replies.length === 0) {
-        return { found: false, ended: true, page: pn, resp };
+      const count = Number(resp.data?.page?.count);
+      if (Number.isSafeInteger(count) && count >= 0) expected = Math.max(expected, count);
+      if (!Array.isArray(resp.data?.replies) && !(resp.data?.replies === null && count === 0)) {
+        return { incomplete: '接口没有返回可识别的回复列表' };
       }
-
+      if (!replies.length) {
+        return seen.size < expected ? { incomplete: '已读取的回复少于接口计数' } : { found: false, ended: true };
+      }
       const hit = findReply(replies, rpid);
       if (hit) {
         return { found: true, reply: hit, page: pn, resp };
       }
 
-      await sleepWithCancel(SETTINGS.pageDelayMs, token);
+      const before = seen.size;
+      for (const item of replies) {
+        const id = item?.rpid_str || item?.rpid;
+        if (id) seen.add(String(id));
+      }
+      if (seen.size === before) return { incomplete: '接口重复返回同一批回复' };
+      if (expected && seen.size >= expected) return { found: false, ended: true };
+      // requestJson enforces the interval across both pages and accounts.
     }
 
-    return { found: false, reachedLimit: true, page: SETTINGS.maxReplyPages - 1 };
+    return { incomplete: '已达到设置中的楼中楼页数上限' };
+  }
+
+  function incompleteScan(reason) {
+    return {
+      kind: 'incomplete', title: '楼中楼扫描未完成', tone: 'info',
+      status: reason + '，暂时无法判断这条回复的可见性。可稍后重试或调整扫描页数。',
+    };
   }
 
   async function detectChildComment(reply, steps, token) {
@@ -1538,6 +1614,7 @@
     }
 
     if (anonymous.unavailable) return makeRiskControlUnavailableResult(steps);
+    if (anonymous.incomplete) return incompleteScan(anonymous.incomplete);
 
     steps.push('2. 匿名态未找到，继续登录态扫描回复页。');
     const login = await scanChildPages({ oid, type, root, rpid, login: true, steps, token });
@@ -1556,6 +1633,7 @@
     }
 
     if (login.unavailable) return makeRiskControlUnavailableResult(steps);
+    if (login.incomplete) return incompleteScan(login.incomplete);
 
     return {
       kind: 'deleted',
@@ -1568,13 +1646,13 @@
   async function detectCommentVisibility(reply, { waitFirst = true, token = createCancelToken() } = {}) {
     const comment = getCommentText(reply);
     const steps = [];
+    STATE.lastReport = '';
+    STATE.lastReply = reply;
+    STATE.diagnostics = createDiagnostics();
 
     if (!reply || !reply.oid || !reply.type || !reply.rpid) {
       throw new Error(`发评响应缺少必要字段：${stringifyForUser(reply)}`);
     }
-
-    STATE.lastReply = reply;
-    STATE.diagnostics = createDiagnostics();
 
     if (waitFirst) {
       await waitBeforeCheck(comment, token);
@@ -1674,7 +1752,7 @@
       } catch (error) {
         if (isCancelledError(error)) {
           log('检测已取消');
-          break;
+          continue;
         }
         warn('检测失败', error);
         if (STATE.diagnostics) {
@@ -1698,12 +1776,18 @@
       return;
     }
 
-    const reply = json?.data?.reply;
-    if (!reply || !reply.rpid) {
+    const raw = json?.data?.reply;
+    if (!raw || !(raw.rpid_str || raw.rpid)) {
       warn('发评成功但响应中没有 reply/rpid', json);
       return;
     }
 
+    // Keep exact IDs and only the fields needed for a subsequent check.
+    const reply = {
+      oid: raw.oid_str || raw.oid, type: raw.type,
+      rpid: raw.rpid_str || raw.rpid, root: raw.root_str || raw.root || 0,
+      content: { message: getCommentText(raw) },
+    };
     log('捕获发评成功响应，准备检测', reply);
     enqueueReply(reply);
   }
@@ -1847,6 +1931,19 @@
       patchXhr();
       exposeDebugApi();
       ensureUi().catch((error) => warn('UI 初始化失败', error));
+      if (typeof GM_registerMenuCommand === 'function' && W.top === W.self) {
+        GM_registerMenuCommand('BiliEcho · 本页检测记录与设置', async () => {
+          await ensureUi();
+          if (!STATE.running && STATE.results.length) {
+            viewResult(String(STATE.results[0].reply.rpid));
+          } else if (!STATE.running) {
+            await UI.open({ title: 'BiliEcho', status: '本页还没有完成的检测。记录仅保留到本页刷新或关闭。' });
+            document.getElementById('bfc-lite-settings-panel').hidden = false;
+          } else {
+            document.getElementById('bfc-lite-card').style.display = 'block';
+          }
+        });
+      }
       log('脚本已加载：仅保留评论可见性检测，无 AI，无 API Key。');
     } catch (error) {
       warn('初始化失败', error);

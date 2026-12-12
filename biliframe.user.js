@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BiliFrame · B站自适应大屏布局
 // @namespace    https://github.com/yunnre060214-sudo/bilibili-userscripts
-// @version      1.0.1
+// @version      1.1.0
 // @description  沉浸观看、紧凑双栏、原版布局一键切换；播放器按窗口宽高自适应，保留弹幕、评论和推荐。
 // @author       yunnre060214-sudo
 // @match        https://www.bilibili.com/video/*
@@ -23,7 +23,7 @@
   if (window.top !== window.self || document.getElementById('biliframe-style')) return;
 
   const KEY = 'biliframe.settings.v1';
-  const DEFAULTS = { mode: 'cinema', compactNav: true, margin: 12, height: 100, sidebar: 320 };
+  const DEFAULTS = { mode: 'cinema', compactNav: true, foldBar: false, fit: 'contain', margin: 12, height: 100, sidebar: 320 };
   const MODES = ['cinema', 'daily', 'original'];
   const html = document.documentElement;
   const clamp = (n, lo, hi, fallback) => Number.isFinite(Number(n)) ? Math.min(hi, Math.max(lo, Number(n))) : fallback;
@@ -34,6 +34,8 @@
       return {
         mode: MODES.includes(saved?.mode) ? saved.mode : DEFAULTS.mode,
         compactNav: typeof saved?.compactNav === 'boolean' ? saved.compactNav : DEFAULTS.compactNav,
+        foldBar: saved?.foldBar === true,
+        fit: ['cover', 'native'].includes(saved?.fit) ? saved.fit : DEFAULTS.fit,
         margin: clamp(saved?.margin ?? 12, 6, 32, 12),
         height: clamp(saved?.height ?? 100, 70, 100, 100),
         sidebar: clamp(saved?.sidebar ?? 320, 240, 420, 320),
@@ -118,9 +120,16 @@
     html[data-biliframe-active] #playerWrap .bpx-player-video-wrap { width: 100% !important; height: 100% !important; }
     html[data-biliframe-active] #playerWrap .bpx-player-video-wrap > video {
       width: 100% !important; height: 100% !important; max-width: 100% !important;
-      max-height: 100% !important; object-fit: contain !important;
+      max-height: 100% !important;
+    }
+    html[data-biliframe-active] [data-biliframe-fit="contain"] #playerWrap .bpx-player-video-wrap > video {
+      object-fit: contain !important;
+    }
+    html[data-biliframe-active] [data-biliframe-fit="cover"] #playerWrap .bpx-player-video-wrap > video {
+      object-fit: cover !important;
     }
     #biliframe-toolbar { display: block; position: sticky; top: 0; z-index: 1001; width: 100%; }
+    #biliframe-toolbar[data-folded] { height: 0; }
     html[data-biliframe-mode="original"] #biliframe-toolbar { position: fixed; top: auto; bottom: 12px; right: 12px; width: auto; }
     #biliframe-toolbar[hidden], html[data-biliframe-special] #biliframe-toolbar { display: none !important; }
     @media (max-width: 960px) {
@@ -142,6 +151,7 @@
     frame = requestAnimationFrame(() => { frame = 0; sync(); });
   }
   function setMode(mode) {
+    if (mode !== settings.mode) setPanel(false);
     settings.mode = mode;
     save();
     // Apply before measuring: the new grid and header visibility determine available height.
@@ -151,6 +161,7 @@
   function setPanel(open) {
     panelOpen = open;
     if (!ui) return;
+    host.toggleAttribute('data-settings', open);
     ui.querySelector('.panel').hidden = !open;
     ui.querySelector('[data-action="settings"]').setAttribute('aria-expanded', String(open));
     if (open) ui.querySelector('[name="height"]').focus();
@@ -166,6 +177,18 @@
         * { box-sizing: border-box; } [hidden] { display: none !important; }
         .bar { height: 40px; padding: 0 12px; display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #e9eaf1;
           background: linear-gradient(110deg,#fafbff,#fff7fb 60%,#f3fbff); }
+        .handle { display: none; }
+        :host([data-folded]) .handle {
+          display: grid; place-items: center; position: absolute; left: 50%; top: 0; transform: translateX(-50%);
+          width: 68px; height: 12px; padding: 0; border-radius: 0 0 10px 10px;
+          background: #fff; box-shadow: 0 1px 6px #18234030;
+        }
+        .handle::before { content: ""; width: 30px; height: 3px; background: #788196; border-radius: 3px; }
+        :host([data-folded]) .bar { position: absolute; inset: 0 0 auto; visibility: hidden; }
+        :host([data-folded]:is(:hover, :focus-within, [data-settings])) .bar {
+          visibility: visible; box-shadow: 0 4px 12px #20254515;
+        }
+        :host([data-folded]:is(:hover, :focus-within, [data-settings])) .handle { top: 40px; }
         .brand { font-weight: 750; letter-spacing: .2px; } .hint { color: #7c8395; font-size: 12px; }
         :host([data-original]) .bar { border: 1px solid #e3e5ef; border-radius: 8px; box-shadow: 0 4px 20px #20254515; }
         :host([data-original]) .brand, :host([data-original]) .hint { display: none; }
@@ -175,15 +198,18 @@
         button:hover { background: #ececf5; } button[aria-pressed="true"] { color: #584cac; background: #eae7fc; }
         button:focus-visible, input:focus-visible { outline: 2px solid #7d6cc8; outline-offset: 2px; }
         .panel { position: absolute; right: 12px; top: 46px; width: min(330px,calc(100vw - 24px)); padding: 16px;
-          background: #fff; border: 1px solid #e3e5ef; border-radius: 12px; box-shadow: 0 12px 40px #20254525; }
+          max-height: calc(100dvh - 74px); overflow: auto; background: #fff; border: 1px solid #e3e5ef; border-radius: 12px; box-shadow: 0 12px 40px #20254525; }
         .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-weight: 650; }
         label { display: block; margin: 12px 0; } .line { display: flex; justify-content: space-between; gap: 10px; }
         output { color: #77639f; font-variant-numeric: tabular-nums; } input[type="range"] { display: block; width: 100%; margin-top: 6px; accent-color: #8775cb; }
         .check { display: flex; gap: 8px; align-items: center; } .note { margin: 12px 0 0; color: #767c8e; font-size: 12px; }
+        select { color: inherit; font: inherit; background: white; border-radius: 6px; border: 1px solid #d1d4df; padding: 3px 6px; }
+        @media (max-width: 440px) { .brand, .spacer { display: none; } .bar { justify-content: center; } }
         @media (max-width: 620px) { .hint { display: none; } .bar { gap: 4px; padding: 0 6px; } button { padding: 4px 6px; } }
       </style>
+      <button class="handle" type="button" data-action="pin" aria-label="固定显示工具栏" title="固定显示工具栏"></button>
       <div class="bar" role="region" aria-label="BiliFrame 视频布局">
-        <span class="brand" title="BiliFrame v1.0.1">BiliFrame</span><span class="hint">随窗口自适应</span><span class="spacer"></span>
+        <span class="brand" title="BiliFrame v1.1.0">BiliFrame</span><span class="hint">随窗口自适应</span><span class="spacer"></span>
         <div class="modes" role="group" aria-label="观看布局">
           <button type="button" data-mode="cinema" title="播放器置顶，信息和推荐在下方">沉浸</button>
           <button type="button" data-mode="daily" title="紧凑双栏，保留右侧推荐">日常</button>
@@ -197,9 +223,13 @@
         <label><span class="line"><span>播放器可用高度</span><output data-value="height"></output></span><input name="height" type="range" min="70" max="100" step="1"></label>
         <label><span class="line"><span>页面边距</span><output data-value="margin"></output></span><input name="margin" type="range" min="6" max="32" step="1"></label>
         <label><span class="line"><span>推荐栏宽度</span><output data-value="sidebar"></output></span><input name="sidebar" type="range" min="240" max="420" step="10"></label>
+        <label class="line">画面显示<select name="fit">
+          <option value="contain">完整显示</option><option value="cover">裁切填充</option><option value="native">跟随播放器</option>
+        </select></label>
+        <label class="check"><input name="foldBar" type="checkbox">沉浸时收起工具栏，移到顶部横条展开</label>
         <label class="check"><input name="compactNav" type="checkbox">收起 B 站顶部导航</label>
         <button type="button" data-action="reset">恢复默认设置</button>
-        <p class="note">Option / Alt + L 切换布局。视频保持原比例；评论和推荐可向下滚动访问。</p>
+        <p class="note">Option / Alt + L 切换布局。“跟随播放器”可配合 BiliForge 裁切模式。</p>
       </div>`;
     ui.addEventListener('click', event => {
       const button = event.target.closest('button');
@@ -208,12 +238,13 @@
       else if (button.dataset.action === 'settings') setPanel(!panelOpen);
       else if (button.dataset.action === 'close') { setPanel(false); ui.querySelector('[data-action="settings"]').focus(); }
       else if (button.dataset.action === 'nav') { settings.compactNav = !settings.compactNav; save(); sync(); }
+      else if (button.dataset.action === 'pin') { settings.foldBar = false; save(); sync(); }
       else if (button.dataset.action === 'reset') { settings = { ...DEFAULTS }; save(); sync(); }
     });
     ui.addEventListener('input', event => {
       const input = event.target;
-      if (!(input instanceof HTMLInputElement)) return;
-      if (input.name === 'compactNav') settings.compactNav = input.checked;
+      if (input.name === 'fit') settings.fit = input.value;
+      else if (['compactNav', 'foldBar'].includes(input.name)) settings[input.name] = input.checked;
       else if (['height', 'margin', 'sidebar'].includes(input.name)) settings[input.name] = Number(input.value);
       else return;
       save(); sync();
@@ -228,21 +259,30 @@
       ui.querySelector(`[name="${name}"]`).value = settings[name];
       ui.querySelector(`[data-value="${name}"]`).textContent = settings[name] + (name === 'height' ? '%' : ' px');
     }
-    ui.querySelector('[name="compactNav"]').checked = settings.compactNav;
+    for (const name of ['compactNav', 'foldBar']) ui.querySelector(`[name="${name}"]`).checked = settings[name];
+    ui.querySelector('[name="fit"]').value = settings.fit;
   }
   function specialScreen() {
     const screen = binding?.container.getAttribute('data-screen');
     return Boolean(document.fullscreenElement || ['web', 'full', 'fullscreen', 'mini'].includes(screen));
   }
+  function bindVideo(next) {
+    if (next === media) return;
+    for (const event of ['loadedmetadata', 'emptied', 'resize']) {
+      media?.removeEventListener(event, schedule);
+      next?.addEventListener(event, schedule);
+    }
+    media = next;
+  }
   function detach() {
     resizeObserver?.disconnect(); screenObserver?.disconnect(); layoutObserver?.disconnect();
-    if (media) { media.removeEventListener('loadedmetadata', schedule); media.removeEventListener('emptied', schedule); }
-    media = null;
+    bindVideo(null);
     if (binding) {
       for (const [node, attr] of markerNodes()) {
         node?.removeAttribute(`data-biliframe-${attr}`);
       }
       binding.root.removeAttribute('data-biliframe-no-sidebar');
+      binding.root.removeAttribute('data-biliframe-fit');
       for (const name of ['margin', 'sidebar', 'video-height', 'player-height']) binding.root.style.removeProperty(`--bfr-${name}`);
     }
     binding = null;
@@ -254,6 +294,7 @@
   }
   function restoreMarkers() {
     for (const [node, name] of markerNodes()) if (node && !node.hasAttribute(`data-biliframe-${name}`)) node.setAttribute(`data-biliframe-${name}`, '');
+    if (binding.root.dataset.biliframeFit !== settings.fit) binding.root.dataset.biliframeFit = settings.fit;
     binding.root.toggleAttribute('data-biliframe-no-sidebar', !binding.right);
   }
   function ensureStyle() {
@@ -263,6 +304,7 @@
   function layoutIntact() {
     if (!binding?.root.isConnected || !binding.container.isConnected || !host?.isConnected || !style.isConnected || style.disabled) return false;
     if (markerNodes().some(([node, name]) => node && (!node.isConnected || !node.hasAttribute(`data-biliframe-${name}`)))) return false;
+    if (binding.root.dataset.biliframeFit !== settings.fit) return false;
     if (binding.root.hasAttribute('data-biliframe-no-sidebar') !== !binding.right) return false;
     const special = specialScreen();
     const active = settings.mode !== 'original' && !special;
@@ -288,7 +330,7 @@
     createToolbar();
     root.parentElement.insertBefore(host, root);
     resizeObserver = new ResizeObserver(schedule);
-    for (const node of [root, binding.title, binding.header, host, container.querySelector('.bpx-player-sending-area')]) if (node) resizeObserver.observe(node);
+    for (const node of [root, binding.title, binding.header, host]) if (node) resizeObserver.observe(node);
     lastScreen = container.getAttribute('data-screen');
     screenObserver = new MutationObserver(() => {
       const next = container.getAttribute('data-screen');
@@ -296,7 +338,7 @@
     });
     screenObserver.observe(container, { attributes: true, attributeFilter: ['data-screen'] });
     layoutObserver = new MutationObserver(() => { if (!layoutIntact()) schedule(); });
-    for (const node of [html, root, left, right, slot]) if (node) layoutObserver.observe(node, { attributes: true, attributeFilter: ['data-biliframe-active', 'data-biliframe-special', 'data-biliframe-mode', 'data-biliframe-nav', 'data-biliframe-root', 'data-biliframe-left', 'data-biliframe-right', 'data-biliframe-player-slot', 'data-biliframe-no-sidebar', 'style'] });
+    for (const node of [html, root, left, right, slot]) if (node) layoutObserver.observe(node, { attributes: true, attributeFilter: ['data-biliframe-active', 'data-biliframe-special', 'data-biliframe-mode', 'data-biliframe-nav', 'data-biliframe-root', 'data-biliframe-left', 'data-biliframe-right', 'data-biliframe-player-slot', 'data-biliframe-no-sidebar', 'data-biliframe-fit', 'style'] });
     return true;
   }
   function variable(name, value) {
@@ -315,21 +357,23 @@
     html.setAttribute('data-biliframe-mode', settings.mode);
     html.setAttribute('data-biliframe-nav', settings.compactNav ? 'hidden' : 'visible');
     host.hidden = special;
+    host.toggleAttribute('data-folded', settings.foldBar && settings.mode === 'cinema' && !special);
     host.toggleAttribute('data-original', settings.mode === 'original');
     renderUI();
-    if (settings.mode === 'original' || special) { setPanel(false); return; }
+    if (special) { setPanel(false); return; }
+    if (settings.mode === 'original') return;
     variable('margin', `${settings.margin}px`); variable('sidebar', `${settings.sidebar}px`);
-    const nextMedia = binding.container.querySelector('video');
-    if (nextMedia !== media) {
-      if (media) { media.removeEventListener('loadedmetadata', schedule); media.removeEventListener('emptied', schedule); }
-      media = nextMedia;
-      if (media) { media.addEventListener('loadedmetadata', schedule); media.addEventListener('emptied', schedule); }
-    }
+    bindVideo(binding.container.querySelector('video'));
     const viewportHeight = Math.min(window.innerHeight, window.visualViewport?.height || window.innerHeight);
     const toolbarHeight = host.getBoundingClientRect().height;
     const headerHeight = binding.header?.getBoundingClientRect().height || 0;
     const titleHeight = settings.mode === 'daily' ? (binding.title?.getBoundingClientRect().height || 0) + 12 : 0;
     const sending = binding.container.querySelector('.bpx-player-sending-area');
+    if (binding.sending !== sending) {
+      if (binding.sending) resizeObserver.unobserve(binding.sending);
+      if (sending) resizeObserver.observe(sending);
+      binding.sending = sending;
+    }
     const sendingHeight = sending?.getBoundingClientRect().height || 0;
     const width = settings.mode === 'cinema' ? binding.root.getBoundingClientRect().width : binding.left.getBoundingClientRect().width;
     const ratio = media?.videoWidth && media?.videoHeight ? media.videoWidth / media.videoHeight : 16 / 9;

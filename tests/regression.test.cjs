@@ -72,6 +72,7 @@ function liveQuality(extra = {}) {
       quality: LiveQualityController,
       failureGuard: LiveFailureGuard,
       cdn: LiveCDNOptimizer,
+      network: NetworkManager,
     };`,
     extra
   );
@@ -151,22 +152,22 @@ test('stable releases keep each public and migration userscript aligned', () => 
   const legacyForge = source('make-bilibili-great-again-promax');
   const exporterCode = source('bilibili-comment-thread-exporter');
 
-  for (const [code, version] of [[primaryEcho, '1.0.1'], [legacyEcho, '1.0.1'], [primaryForge, '1.0.0'], [legacyForge, '1.0.0'], [exporterCode, '1.3.3']]) {
+  for (const [code, version] of [[primaryEcho, '1.1.0'], [legacyEcho, '1.1.0'], [primaryForge, '1.1.0'], [legacyForge, '1.1.0'], [exporterCode, '1.4.0']]) {
     assert.equal(code.match(/^\/\/ @version\s+([^\s]+)$/m)?.[1], version);
   }
 
   assert.equal(legacyEcho, primaryEcho);
   assert.equal(legacyForge, primaryForge);
-  assert.match(primaryForge, /version:\s*'1\.0\.0'/);
-  assert.match(exporterCode, /version:\s*"1\.3\.3"/);
+  assert.match(primaryForge, /version:\s*'1\.1\.0'/);
+  assert.match(exporterCode, /version:\s*"1\.4\.0"/);
 });
 
 test('README declares current product versions and preserves the first stable baseline', () => {
   const readme = repoFile('README.md');
 
-  assert.match(readme, /BiliForge \*\*1\.0\.0\*\*/);
-  assert.match(readme, /BiliEcho \*\*1\.0\.1\*\*/);
-  assert.match(readme, /评论楼层导出器 \*\*1\.3\.3\*\*/);
+  assert.match(readme, /BiliForge \*\*1\.1\.0\*\*/);
+  assert.match(readme, /BiliEcho \*\*1\.1\.0\*\*/);
+  assert.match(readme, /评论楼层导出器 \*\*1\.4\.0\*\*/);
   assert.match(readme, /1\.0\.0 是三个脚本共同的首个正式稳定基线/);
 });
 
@@ -185,7 +186,7 @@ test('README exporter version matches the userscript header', () => {
 
 test('stable exporter keeps the event-driven architecture and no legacy scanners', () => {
   const code = source('bilibili-comment-thread-exporter');
-  assert.match(code, /@version\s+1\.3\.3/);
+  assert.match(code, /@version\s+1\.4\.0/);
   assert.doesNotMatch(code, /function\s+patchFetch\b/);
   assert.doesNotMatch(code, /function\s+patchXhr\b/);
   assert.doesNotMatch(code, /function\s+observePage\b/);
@@ -699,7 +700,7 @@ test('exporter paginates, deduplicates and flattens replies', async () => {
     seedReply: reply('3', '2'),
   });
 
-  assert.equal(result.exporter.version, '1.3.3');
+  assert.equal(result.exporter.version, '1.4.0');
   assert.equal(result.exporter.duplicateReplyCount, 1);
   assert.equal(result.exporter.complete, true);
   assert.equal(result.exporter.expectedReplyCount, 4);
@@ -1143,9 +1144,9 @@ test('BiliEcho cancellation prevents fallback requests after fetch fails', async
   assert.equal(fallback, 0);
 });
 
-test('BiliForge 1.0.0 owns the live quality controller', () => {
+test('BiliForge owns the live quality controller', () => {
   const code = source('biliforge');
-  assert.match(code, /@version\s+1\.0\.0/);
+  assert.match(code, /@version\s+1\.1\.0/);
   assert.match(code, /const LiveQualityController = \{/);
   assert.match(code, /const LiveFailureGuard = \{/);
   assert.match(code, /const LiveCDNOptimizer = \{/);
@@ -1178,9 +1179,10 @@ test('BiliForge live quality applies the latest visibility request during menu l
   let items = [];
   const high = item('原画', '10000');
   const low = item('流畅', '80');
+  const medium = item('高清', '150');
   const doc = {
     hidden: false,
-    querySelector: selector => selector.includes('.active') ? high : { click() {} },
+    querySelector: selector => selector.includes('.active') ? medium : { click() {} },
     querySelectorAll: () => items,
   };
 
@@ -1191,10 +1193,13 @@ test('BiliForge live quality applies the latest visibility request during menu l
 
   api.quality.selectQuality('low', false);
   api.quality.selectQuality('high', false);
-  items = [high, low];
+  items = [high, medium, low];
+  assert.equal(pending.length, 1);
   while (pending.length) pending.shift()();
 
-  assert.equal(clicks.at(-1), '原画');
+  assert.deepEqual(clicks, ['原画']);
+  assert.equal(api.quality.switching, false);
+  assert.equal(api.quality.pendingSelection, null);
 });
 
 test('BiliForge FailureGuard temporarily blocks auto-high without erasing the user preference', () => {
@@ -1275,4 +1280,104 @@ test('BiliForge skips redundant live quality clicks and refreshes', () => {
 
   assert.deepEqual(clicks, []);
   assert.deepEqual(pending, []);
+});
+
+test('a delayed return to an already selected high quality does not click or refresh', () => {
+  const pending = [];
+  const clicks = [];
+  const high = { textContent: '原画', click: () => clicks.push('high') };
+  const low = { textContent: '流畅', click: () => clicks.push('low') };
+  let items = [];
+  const { quality } = liveQuality({
+    document: {
+      querySelector: s => s.includes('.active') ? high : { click() {} },
+      querySelectorAll: () => items,
+    },
+    setTimeout: fn => pending.push(fn),
+  });
+  quality.switchToLow();
+  quality.switchToHigh(true);
+  items = [high, low];
+  pending.shift()();
+  assert.deepEqual(clicks, []);
+  assert.deepEqual(pending, []);
+  assert.equal(quality.switching, false);
+});
+
+test('live policies persist, ignore disabled options and invalidate delayed refreshes', () => {
+  const commands = new Map(), pending = [], clicks = [], writes = [];
+  const win = new EventTarget();
+  win.localStorage = { getItem: () => 'visible', setItem: (key, value) => writes.push([key, value]) };
+  const doc = new EventTarget();
+  doc.hidden = false;
+  doc.hasFocus = () => false;
+  const option = text => ({ textContent: text, click() { active = this; clicks.push(text); } });
+  const low = option('流畅'), high = option('1080p');
+  let active = low;
+  doc.querySelector = s => s.includes('.active') ? active : option('refresh');
+  doc.querySelectorAll = () => [{ ...option('4K'), disabled: true }, high, low];
+  const { quality } = liveQuality({
+    document: doc, window: win, setTimeout: fn => pending.push(fn),
+    GM_registerMenuCommand: (label, fn) => commands.set(label, fn),
+  });
+  quality.init();
+  win.dispatchEvent(new Event('blur'));
+  assert.deepEqual(clicks, ['1080p']);
+  doc.hidden = true;
+  win.dispatchEvent(new Event('focus'));
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(clicks, ['1080p', '流畅']);
+  doc.hidden = false;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(pending.length, 1);
+  commands.get('BiliForge 直播 · 手动选择画质')();
+  pending.shift()();
+  win.dispatchEvent(new Event('blur'));
+  doc.hidden = true;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(clicks, ['1080p', '流畅', '1080p']);
+  assert.deepEqual(writes, [['biliforge.live.qualityPolicy', 'manual']]);
+  commands.get('BiliForge 直播 · 失焦或隐藏时降画质')();
+  assert.equal(clicks.at(-1), '流畅');
+});
+
+test('manual mode aborts an in-flight menu selection and disables forced quality URLs', () => {
+  const pending = [], clicks = [];
+  let items = [];
+  const { quality, cdn, network } = liveQuality({
+    location: { host: 'live.bilibili.com' },
+    window: { forceHighestQuality: true },
+    document: {
+      querySelector: s => s.includes('.active') ? { textContent: '原画' } : { click() {} },
+      querySelectorAll: () => items,
+    },
+    setTimeout: fn => pending.push(fn),
+  });
+  cdn.init();
+  const rule = network.rules.get('live-cdn-optimizer');
+  const url = 'https://host.bilivideo.com/live-bvc/1/live_123_456_low.m3u8';
+  assert.notEqual(rule(url), null);
+  quality.switchToLow();
+  quality.setPolicy('manual');
+  items = [{ textContent: '流畅', click: () => clicks.push('low') }];
+  while (pending.length) pending.shift()();
+  assert.deepEqual(clicks, []);
+  assert.equal(rule(url), null);
+});
+
+test('all five primary scripts have matching README install versions and update targets', () => {
+  const readme = repoFile('README.md');
+  for (const [name, label] of [
+    ['biliforge', 'BiliForge'], ['biliframe', 'BiliFrame'], ['biliecho', 'BiliEcho'],
+    ['bilibili-comment-thread-exporter', '评论楼层导出器'], ['bilibili-live-prophecy', 'B站直播预言'],
+  ]) {
+    const script = source(name);
+    const version = script.match(/^\/\/ @version\s+(\S+)/m)[1];
+    const url = `https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/main/${name}.user.js`;
+    assert.ok(readme.includes(`[安装 ${label} ${version}](${url})`), label);
+    for (const key of ['downloadURL', 'updateURL']) {
+      const actual = script.match(new RegExp(`^// @${key}\\s+(\\S+)`, 'm'))[1];
+      assert.equal(actual.replace('/refs/heads/main/', '/main/'), url);
+    }
+  }
 });

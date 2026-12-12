@@ -18,7 +18,7 @@ function load(extra = {}) {
   vm.runInContext(code.replace('  boot();', `
     globalThis.api = {
       captureVideoSource, fetchVideoSubtitles, fetchThread, formatThreadMarkdown,
-      normalizeSubtitleUrl, normalizeSubtitleCues,
+      normalizeSubtitleUrl, normalizeSubtitleCues, formatSrt,
       beginExportTask, cancelActiveTask, requestJsonWithRetry,
       setRequest(fn) { dependencies.requestJson = fn; },
       setDelay(fn) { dependencies.waitBetweenPages = fn; },
@@ -325,6 +325,8 @@ function setupFullScript(t, {
   const connectDomains = Array.from(scriptCode.split('// ==/UserScript==')[0]
     .matchAll(/^\/\/ @connect\s+(\S+)/gm), match => match[1]);
   window.Blob = Blob;
+  const commands = new Map();
+  window.GM_registerMenuCommand = (name, fn) => commands.set(name, fn);
   window.GM_info = { scriptHandler: 'Tampermonkey', version: '5.5.0', downloadMode };
   window.GM_setClipboard = (text, type, done) => { copies.push({ text, type }); queueMicrotask(done); };
   window.GM_download = details => {
@@ -402,7 +404,7 @@ function setupFullScript(t, {
     assert.equal(item.getAttribute('aria-busy'), 'false');
   }
 
-  return { window, downloads, requests, copies, openMenu, clickAction, async clickExport() {
+  return { window, commands, downloads, requests, copies, openMenu, clickAction, async clickExport() {
     const downloadCount = downloads.length;
     await clickAction('download-md');
     assert.equal(downloads.length, downloadCount + 1, 'the complete script must initiate one Markdown download');
@@ -609,4 +611,82 @@ test('native download fallback is a visible persistent real link with uncancelle
   assert.match(a.download,/\.md$/);assert.match(a.href,/^blob:/);assert.equal(a.textContent,'保存文件');assert.equal(a.style.pointerEvents,'auto');
   a.click();a.click();assert.equal(s.downloads.length,2);assert.equal(a.isConnected,true);
   [...toast.querySelectorAll('button')].find(b=>b.textContent==='关闭').click();assert.equal(toast.isConnected,false);
+});
+
+test('subtitle commands need neither a comment nor a reply API request', async t => {
+  const s = setupFullScript(t);
+  s.window.document.querySelector('bili-comment-action-buttons-renderer').remove();
+  await s.commands.get('下载当前分 P 字幕（SRT）')();
+  assert.equal(s.downloads.length, 1);
+  assert.equal(s.downloads[0].name, '原视频-P2.srt');
+  assert.equal(await s.downloads[0].blob.text(), '1\r\n00:00:00,000 --> 00:00:01,000\r\n原视频第二集字幕\r\n\r\n');
+  assert.equal(new URL(s.requests[0].url).searchParams.get('bvid'), 'BV1234567890');
+  assert.equal(new URL(s.requests[1].url).searchParams.get('cid'), '200');
+  await s.commands.get('复制当前分 P 字幕正文')();
+  assert.equal(s.copies[0].text, '原视频第二集字幕');
+  assert.equal(s.downloads.length, 1);
+  assert.ok(s.requests.every(r => !r.url.includes('/reply/')));
+});
+
+test('SRT rounds milliseconds across hours, preserves order and skips invalid intervals', () => {
+  const { api } = load();
+  const result = api.formatSrt(api.normalizeSubtitleCues([
+    { from: 3599.9999, to: 3601.2, content: '甲\n \n乙' },
+    { from: 3, to: 3, content: '没有时长' },
+    { from: 0, to: 0.011, content: '开始' },
+    { from: 10, content: '没有结束时间' }, { content: '缺失时间' },
+  ]));
+  assert.equal(result.count, 2);
+  assert.equal(result.text, '1\r\n00:00:00,000 --> 00:00:00,011\r\n开始\r\n\r\n2\r\n01:00:00,000 --> 01:00:01,200\r\n甲\r\n乙\r\n\r\n');
+});
+
+test('a track without timestamps is skipped only when SRT timing is required', async () => {
+  const { api } = load();
+  fixtures(api, {
+    tracks: [track('zh-CN', '//i0.hdslb.com/untimed'), track('en')],
+    respond: url => url.pathname === '/untimed' ? { body: [{ content: '正文' }] } : undefined,
+  });
+  assert.equal((await api.fetchVideoSubtitles(source(api))).language, 'zh-CN');
+  assert.equal((await api.fetchVideoSubtitles(source(api), undefined, true)).language, 'en');
+});
+
+test('unavailable standalone subtitles never create an empty file or overwrite the clipboard', async t => {
+  const s = setupFullScript(t, { available: false });
+  for (const fn of s.commands.values()) await fn();
+  assert.equal(s.downloads.length + s.copies.length, 0);
+  assert.match(s.window.document.getElementById('bce-thread-exporter-toast').textContent, /未提供平台字幕/);
+});
+
+test('Shift on either native action omits subtitles and every subtitle request', async t => {
+  const s = setupFullScript(t);
+  for (const id of ['copy-md', 'download-md']) {
+    const item = (await s.openMenu()).querySelector(`[data-bce-action="${id}"]`);
+    item.dispatchEvent(new s.window.MouseEvent('click', { shiftKey: true }));
+    await new Promise(r => setImmediate(r));
+  }
+  for (const text of [s.copies[0].text, await s.downloads[0].blob.text()]) {
+    assert.match(text, /根评论正文/);
+    assert.doesNotMatch(text, /视频字幕正文/);
+  }
+  assert.equal(s.requests.length, 2);
+  assert.ok(s.requests.every(r => r.url.includes('/reply/reply')));
+});
+
+test('cancelling a pending request stops transport and restores the menu item', async t => {
+  const s = setupFullScript(t);
+  let aborted = false;
+  s.window.GM_xmlhttpRequest = request => ({
+    abort() { aborted = true; request.onabort(); },
+  });
+  const item = (await s.openMenu()).querySelector('[data-bce-action="download-md"]');
+  item.click();
+  const toast = s.window.document.getElementById('bce-thread-exporter-toast');
+  const cancel = toast.querySelector('button');
+  assert.equal(cancel.textContent, '取消');
+  cancel.click();
+  await new Promise(r => setImmediate(r));
+  assert.ok(aborted);
+  assert.equal(item.getAttribute('aria-busy'), 'false');
+  assert.match(toast.textContent, /已取消/);
+  assert.equal(s.downloads.length, 0);
 });

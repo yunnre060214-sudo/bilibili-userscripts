@@ -436,14 +436,14 @@ function summaryOf(app) {
   return { summary, note: summary.querySelector('.bili-prophecy-summary-note').textContent, today: stat('today'), all: stat('all') };
 }
 
-test('prophecy 1.3.0 is the version declared to users', () => {
-  assert.equal(source.match(/^\/\/ @version\s+(\S+)/m)[1], '1.3.0');
-  assert.match(source, /const VERSION = '1\.3\.0'/);
+test('the install metadata and runtime declare the same prophecy version', () => {
+  const version = source.match(/^\/\/ @version\s+(\S+)/m)[1];
+  assert.equal(source.match(/const VERSION = '([^']+)'/)[1], version);
   assert.match(source, /@grant\s+GM_getValue/);
   assert.match(source, /@grant\s+GM_setValue/);
   const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
-  assert.match(readme, /^## B站直播预言 1\.3\.0$/m);
-  assert.match(readme, /安装 B站直播预言 1\.3\.0/);
+  assert.equal(readme.match(/^## B站直播预言 (\S+)$/m)[1], version);
+  assert.equal(readme.match(/\[安装 B站直播预言 ([^\]]+)\]/)[1], version);
 });
 
 test('history lays out the newest prediction and sums settled coin changes', async t => {
@@ -817,4 +817,94 @@ test('a corrupt archive is replaced instead of breaking the total', async t => {
   const saved = JSON.parse(store.get('bili-prophecy-archive-v1'));
   assert.equal(saved.version, 1);
   assert.equal(saved.users['1937432404'].records['5'].change, 2);
+});
+
+test('settlement details search titles and anchors locally and use calendar-day ranges', async t => {
+  const now = new Date();
+  const since = offset => Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset) / 1000);
+  const records = [
+    apiRecord({ id: 1, publish: since(0), change: 5 }),
+    apiRecord({ id: 2, publish: since(6), change: -2 }),
+    apiRecord({ id: 3, publish: since(7), change: 10 }),
+    apiRecord({ id: 4, publish: since(0), change: 99, status: 2 }),
+    apiRecord({ id: 5, publish: since(0), change: 99, answer: 0 }),
+  ];
+  records[0].anchor_name = 'Alice';
+  records[0].prophet.question.question = '<img> 测试';
+  let calls = 0;
+  const app = await showFetched(t, async () => { calls++; return jsonPage(records); });
+  await waitFor(() => summaryOf(app).all.value === '+13 硬币');
+  const root = summaryOf(app).summary.querySelector('.bili-prophecy-archive').shadowRoot;
+  const field = root.querySelector('input');
+  const select = root.querySelector('select');
+  const summary = () => root.querySelector('output').textContent;
+  root.querySelector('summary').click();
+  await waitFor(() => root.querySelectorAll('article').length === 3);
+  assert.equal(root.querySelector('img'), null);
+  assert.match(root.querySelector('article').textContent, /<img> 测试/);
+  select.value = '7';
+  select.dispatchEvent(new app.window.Event('change'));
+  assert.equal(summary(), '共 2 条 · 净收益 +3 硬币');
+  for (const [query, result] of [['alice', '+5'], ['题目2', '-2'], ['不存在', null]]) {
+    field.value = query;
+    field.dispatchEvent(new app.window.Event('input'));
+    assert.equal(summary(), result ? `共 1 条 · 净收益 ${result} 硬币` : '没有符合条件的已结算记录');
+  }
+  assert.equal(summaryOf(app).all.value, '+13 硬币');
+  assert.equal(calls, 1);
+});
+
+test('the archive paginates and drops the old filter and records when the account changes', async t => {
+  const now = Math.floor(Date.now() / 1000);
+  let records = Array.from({ length: 13 }, (_, i) => apiRecord({ id: i + 1, publish: now - i, change: 1 }));
+  const app = await openStoredHistory(t, new Map(), async () => jsonPage(records), 111);
+  await waitFor(() => summaryOf(app).all.value === '+13 硬币');
+  const host = () => summaryOf(app).summary.querySelector('.bili-prophecy-archive');
+  const panel = host();
+  const root = panel.shadowRoot;
+  root.querySelector('summary').click();
+  await waitFor(() => root.querySelectorAll('article').length === 10);
+  root.querySelector('footer button:last-child').click();
+  assert.equal(root.querySelectorAll('article').length, 3);
+  assert.equal(root.querySelector('footer span').textContent, '2 / 2');
+  root.querySelector('input').value = '旧账号';
+  records = [apiRecord({ id: 200, publish: now, change: 4 })];
+  app.sdk.getUserInfo = async () => ({ uid: 222, isLogin: true });
+  app.window.document.querySelector('.title-line > .sub').textContent = '等待结算';
+  await waitFor(() => summaryOf(app).all.value === '+4 硬币');
+  assert.equal(panel.isConnected, false);
+  assert.equal(host().shadowRoot.querySelector('input').value, '');
+  assert.equal(host().shadowRoot.querySelector('details').open, false);
+});
+
+test('a long page-only question is reconciled once without merging distinct official IDs', async t => {
+  const now = Math.floor(Date.now() / 1000) - 120;
+  const store = new Map();
+  const title = '题'.repeat(120);
+  const record = { id: 'fp:old', publishedMs: now * 1000, change: 3, title: title.slice(0, 80), anchor: '测试主播' };
+  store.set('bili-prophecy-archive-v1', JSON.stringify({
+    version: 1,
+    users: { 111: { startedAt: now * 1000, complete: false, records: { 'fp:old': record } } },
+  }));
+  const records = [1, 2].map(id => {
+    const row = apiRecord({ id, publish: now, change: 3 });
+    row.prophet.question.question = title;
+    return row;
+  });
+  const app = await openStoredHistory(t, store, async () => jsonPage(records), 111);
+  await waitFor(() => summaryOf(app).all.value === '+6 硬币');
+  assert.deepEqual(Object.keys(JSON.parse(store.get('bili-prophecy-archive-v1')).users['111'].records), ['1', '2']);
+});
+
+test('old visible cards do not enter the new account archive when the SDK changes users', async t => {
+  const store = new Map();
+  const app = await openStoredHistory(t, store, async () => jsonPage([]), 111);
+  await waitFor(() => summaryOf(app).all.value === '0 硬币');
+  app.sdk.getUserInfo = async () => ({ uid: 222 });
+  app.window.document.querySelector('.content').innerHTML = historyCard({
+    question: '旧账号缓存', status: '2025-11-05 18:22:13', coins: '+15',
+  });
+  await waitFor(() => JSON.parse(store.get('bili-prophecy-archive-v1')).users['222']);
+  assert.deepEqual(JSON.parse(store.get('bili-prophecy-archive-v1')).users['222'].records, {});
+  assert.equal(summaryOf(app).all.value, '0 硬币');
 });

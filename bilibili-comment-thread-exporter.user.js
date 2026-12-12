@@ -2,11 +2,11 @@
 // @name         Bilibili Comment Thread Exporter
 // @name:zh-CN   B站评论楼层导出器
 // @namespace    https://space.bilibili.com/1937432404
-// @version      1.3.3
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/refs/heads/main/bilibili-comment-thread-exporter.user.js
 // @downloadURL  https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/refs/heads/main/bilibili-comment-thread-exporter.user.js
 // @description  Download video subtitles and a complete Bilibili comment thread together as Markdown from the native three-dot menu.
-// @description:zh-CN 在 B 站评论三点菜单中下载或复制 Markdown，在楼层上方附上当前分 P 的字幕正文，并保留精确回复关系。
+// @description:zh-CN 在 B 站评论三点菜单中下载或复制 Markdown，在楼层上方附上当前分 P 的字幕正文，并保留精确回复关系。油猴菜单可单独下载 SRT 或复制字幕。
 // @author       素晴
 // @match        https://www.bilibili.com/video/*
 // @connect      api.bilibili.com
@@ -15,6 +15,7 @@
 // @grant        GM_addElement
 // @grant        GM_download
 // @grant        GM_info
+// @grant        GM_registerMenuCommand
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
 // @run-at       document-start
@@ -30,7 +31,7 @@
 
   const META = Object.freeze({
     id: "bce-thread-exporter",
-    version: "1.3.3",
+    version: "1.4.0",
     installGuard: "__bceCommentExporterV1Installed",
   });
 
@@ -85,13 +86,13 @@
     Object.freeze({
       id: "download-md",
       label: "导出为 MD",
-      title: "下载视频字幕与本楼 Markdown 文件",
+      title: "下载视频字幕与本楼 Markdown 文件，按住 Shift 只保存评论",
       successText: "已导出 Markdown",
     }),
     Object.freeze({
       id: "copy-md",
       label: "复制到剪贴板",
-      title: "复制本楼与视频字幕的 Markdown，限 200 条回复及 256 KiB",
+      title: "复制本楼与视频字幕的 Markdown，按住 Shift 只复制评论，限 200 条回复及 256 KiB",
       successText: "已复制到剪贴板",
     }),
   ]);
@@ -124,7 +125,12 @@
   // ---------------------------------------------------------------------------
 
   function boot() {
+    if (document[META.installGuard]) return;
     installCommentMenuIntegration();
+    if (typeof GM_registerMenuCommand === "function") {
+      GM_registerMenuCommand("下载当前分 P 字幕（SRT）", () => exportSubtitles("srt"));
+      GM_registerMenuCommand("复制当前分 P 字幕正文", () => exportSubtitles("text"));
+    }
     onReady(() => {
       cleanupLegacyUi();
       document.documentElement?.setAttribute("data-bce-version", META.version);
@@ -317,7 +323,7 @@
       runExport({
         ...comment,
         source: { ...menuContext.source, aid: comment.oid, type: comment.type },
-      }, action, item);
+      }, action, item, !event.shiftKey);
     });
   }
 
@@ -501,12 +507,82 @@
   // Export orchestration and task lifecycle
   // ---------------------------------------------------------------------------
 
-  async function runExport(context, action, sourceItem) {
+  async function exportSubtitles(format) {
+    const aid = location.pathname.match(/^\/video\/av(\d+)/i)?.[1] || "";
+    const source = captureVideoSource({ oid: aid });
+    if (!source.aid && !source.bvid) {
+      showToast("请在视频播放页获取字幕。", "warning");
+      return;
+    }
+    const task = beginExportTask();
+    try {
+      showProgress("正在获取视频字幕…", task);
+      const subtitles = await fetchVideoSubtitles(source, task, format === "srt");
+      throwIfCancelled(task);
+      if (subtitles.status !== "ok") {
+        showToast(subtitles.reason, "warning");
+        return;
+      }
+      const label = `P${source.page} · ${subtitles.label}`;
+      if (format === "text") {
+        const text = groupSubtitleCues(subtitles.cues).join("\n\n");
+        showToast("正在复制字幕…");
+        await copyText(text, task, true);
+        throwIfCancelled(task);
+        showToast(`已复制字幕正文（${label}）`, "success");
+        return;
+      }
+
+      const { text, count } = formatSrt(subtitles.cues);
+      const skipped = subtitles.cues.length - count;
+      const detail = `${label} · ${count} 条` + (skipped ? `，跳过 ${skipped} 条无有效时间轴的字幕` : "");
+      const name = `${safeFileName(source.title || source.bvid || aid)}-P${source.page}.srt`;
+      showToast("正在保存 SRT…");
+      const result = await downloadText(name, text, "application/x-subrip;charset=utf-8", task);
+      throwIfCancelled(task);
+      if (result.save) {
+        showToast(`${result.message}。SRT 已准备好（${detail}）`, "warning", result.save);
+      } else {
+        showToast(`已导出 SRT（${detail}）`, skipped ? "warning" : "success");
+      }
+    } catch (error) {
+      if (!isCancelledError(error)) showToast(error.message, "error");
+    } finally {
+      finishExportTask(task);
+    }
+  }
+
+  function validTime(cue) {
+    if (cue.from == null || cue.to == null) return false;
+    const start = Math.round(cue.from * 1000);
+    const end = Math.round(cue.to * 1000);
+    return Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start;
+  }
+
+  function srtTime(seconds) {
+    const ms = Math.round(seconds * 1000);
+    const pad = value => String(Math.floor(value)).padStart(2, "0");
+    return [pad(ms / 3600000), pad(ms / 60000 % 60), pad(ms / 1000 % 60)].join(":") +
+      "," + String(ms % 1000).padStart(3, "0");
+  }
+
+  function formatSrt(cues) {
+    const blocks = [];
+    for (const cue of cues) {
+      if (!validTime(cue)) continue;
+      const range = srtTime(cue.from) + " --> " + srtTime(cue.to);
+      const text = cue.text.split("\n").filter(line => line.trim()).join("\r\n");
+      blocks.push([blocks.length + 1, range, text].join("\r\n"));
+    }
+    return { text: blocks.join("\r\n\r\n") + "\r\n\r\n", count: blocks.length };
+  }
+
+  async function runExport(context, action, sourceItem, includeSubtitles = true) {
     const task = beginExportTask();
     const copying = action.id === "copy-md";
     if (sourceItem) runtime.export.itemTasks.set(sourceItem, task);
     setMenuItemBusy(sourceItem, true, action.label);
-    showToast("正在获取完整楼层…");
+    showProgress("正在获取完整楼层…", task);
 
     try {
       const exportContext = { ...context, source: context.source || captureVideoSource(context) };
@@ -520,19 +596,21 @@
           if (sourceItem?.isConnected && runtime.export.itemTasks.get(sourceItem) === task) {
             sourceItem.textContent = message;
           }
-          showToast(message);
+          showProgress(message, task);
         },
       });
 
       throwIfCancelled(task);
 
-      showToast("正在获取视频字幕…");
-      thread.subtitles = await fetchVideoSubtitles(thread.source, task);
-      throwIfCancelled(task);
+      if (includeSubtitles) {
+        showProgress("正在获取视频字幕…", task);
+        thread.subtitles = await fetchVideoSubtitles(thread.source, task);
+        throwIfCancelled(task);
+      }
 
       const markdown = formatThreadMarkdown(thread);
       const replyCountText = `${thread.exporter.actualReplyCount} 条回复`;
-      const subtitleText = thread.subtitles.status === "ok"
+      const subtitleText = !includeSubtitles ? "，仅评论" : thread.subtitles.status === "ok"
         ? "，含视频字幕"
         : "，字幕未附上，原因见正文";
       const completeText = thread.exporter.truncated
@@ -540,7 +618,8 @@
         : thread.exporter.countMismatch ? "，接口计数有差额" : "";
       const detailText = `${replyCountText}${subtitleText}${completeText}`;
       if (copying) {
-        await copyMarkdown(markdown, task);
+        showToast("正在复制 Markdown…");
+        await copyText(markdown, task);
       } else {
         showToast("正在保存 Markdown…");
         const result = await deliverMarkdown(thread, markdown, task);
@@ -554,7 +633,7 @@
 
       showToast(
         `${action.successText}：${detailText}`,
-        thread.exporter.complete && thread.subtitles.status !== "failed" ? "success" : "warning"
+        thread.exporter.complete && thread.subtitles?.status !== "failed" ? "success" : "warning"
       );
     } catch (error) {
       if (!isCancelledError(error)) {
@@ -951,7 +1030,7 @@
     };
   }
 
-  async function fetchVideoSubtitles(source, task) {
+  async function fetchVideoSubtitles(source, task, requireTiming = false) {
     try {
       throwIfCancelled(task);
       if (source.type !== CONFIG.commentType) {
@@ -959,15 +1038,16 @@
       }
 
       const view = await requestSubtitleJson(
-        buildApiUrl(API.videoView, { aid: source.aid }), task, false, "获取视频信息"
+        buildApiUrl(API.videoView, source.aid ? { aid: source.aid } : { bvid: source.bvid }), task, false, "获取视频信息"
       );
       const video = view?.data;
-      if (String(video?.aid || "") !== String(source.aid)) {
+      if (!video?.aid || (source.aid && String(video.aid) !== String(source.aid))) {
         throw new Error("视频信息与评论所属视频不一致");
       }
       if (source.bvid && video.bvid && source.bvid !== video.bvid) {
         throw new Error("页面已切换，无法确认评论对应的视频字幕");
       }
+      source.aid = String(video.aid);
       if (!source.bvid && video.bvid) source.bvid = String(video.bvid);
       if (video.title) source.title = String(video.title);
 
@@ -1028,6 +1108,7 @@
           if (!Array.isArray(payload?.body)) throw new Error("字幕正文格式异常");
           const cues = normalizeSubtitleCues(payload.body);
           if (cues.length === 0) throw new Error("字幕正文为空");
+          if (requireTiming && !cues.some(validTime)) throw new Error("字幕没有有效的起止时间");
           return {
             status: "ok",
             language: String(track.lan || ""),
@@ -1043,7 +1124,7 @@
       throw lastError || new Error("无法下载字幕正文");
     } catch (error) {
       if (isCancelledError(error)) throw error;
-      return { status: "failed", reason: `字幕获取失败：${error?.message || String(error)}。评论仍已保留。` };
+      return { status: "failed", reason: `字幕获取失败：${error?.message || String(error)}。` };
     }
   }
 
@@ -2168,7 +2249,7 @@
           stream = await handle.createWritable();
           await stream.write(blob);
           await stream.close();
-          text.textContent = "已保存 Markdown 文件。";
+          text.textContent = fileName.endsWith(".srt") ? "已保存 SRT 文件。" : "已保存 Markdown 文件。";
         } catch (error) {
           if (stream) { try { await stream.abort(); } catch (_) { /* already closed */ } }
           if (!handle && error?.name === "AbortError") {
@@ -2201,15 +2282,17 @@
     return messages[reason] || "自动下载未完成";
   }
 
-  function copyMarkdown(markdown, task) {
-    if (new Blob([markdown]).size > CONFIG.clipboardMaxBytes) {
+  function copyText(text, task, subtitlesOnly = false) {
+    const fallback = subtitlesOnly ? "下载 SRT" : "导出为 MD";
+    if (new Blob([text]).size > CONFIG.clipboardMaxBytes) {
+      if (subtitlesOnly) throw new Error("字幕超过 256 KiB，请使用油猴菜单下载 SRT。");
       throw new BceClipboardLimitError(`Markdown 超过 ${CONFIG.clipboardMaxBytes / 1024} KiB`);
     }
     throwIfCancelled(task);
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = window.setTimeout(() => {
-        finish(new Error("未收到复制确认，请检查剪贴板或使用“导出为 MD”。"));
+        finish(new Error(`未收到复制确认，请检查剪贴板或使用“${fallback}”。`));
       }, CONFIG.clipboardConfirmTimeoutMs);
 
       function finish(error) {
@@ -2226,16 +2309,16 @@
       }
 
       function copyFailed() {
-        finish(new Error("无法写入剪贴板，请使用“导出为 MD”。"));
+        finish(new Error(`无法写入剪贴板，请使用“${fallback}”。`));
       }
 
       bindTaskAbort(task, cancelCopy);
       if (settled) return;
       try {
         if (typeof GM_setClipboard === "function") {
-          GM_setClipboard(markdown, "text", () => finish());
+          GM_setClipboard(text, "text", () => finish());
         } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          navigator.clipboard.writeText(markdown).then(() => finish(), copyFailed);
+          navigator.clipboard.writeText(text).then(() => finish(), copyFailed);
         } else {
           copyFailed();
         }
@@ -2253,7 +2336,11 @@
       .slice(0, 80);
   }
 
-  function showToast(message, kind, save) {
+  function showProgress(message, task) {
+    showToast(message, "progress", null, task);
+  }
+
+  function showToast(message, kind, save, task) {
     if (!document.body) return;
 
     if (runtime.ui.toastTimer) clearTimeout(runtime.ui.toastTimer);
@@ -2283,6 +2370,14 @@
 
     if (!toast.isConnected) document.body.appendChild(toast);
     if (save) return;
+    if (kind === "progress") {
+      appendToastButton(toast, "取消", () => {
+        if (runtime.export.activeTask !== task) return;
+        cancelActiveTask();
+        showToast("已取消获取。");
+      });
+      return;
+    }
     runtime.ui.toastTimer = window.setTimeout(() => {
       if (toast.isConnected) toast.remove();
     }, toastDuration(kind));

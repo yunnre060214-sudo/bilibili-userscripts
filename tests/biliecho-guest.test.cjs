@@ -319,3 +319,53 @@ test('disabled or changed confirmation is reported without a false confirmation 
   assert.equal(result.confirmedAfterRetry, false);
   assert.match(result.extra, /结论发生变化/);
 });
+
+const childReply = { oid: '123', type: 1, root: '789', rpid: '9007199254740993' };
+
+test('child scans start at page one and use exact string IDs instead of rounded numbers', async () => {
+  const pages = [];
+  const { api } = load({ fetch: async url => {
+    const page = Number(new URL(url).searchParams.get('pn'));
+    pages.push(page);
+    const rpid_str = page === 1 ? '9007199254740992' : childReply.rpid;
+    return Response.json({ code: 0, data: { page: { count: 2 }, replies: [{ rpid: Number(rpid_str), rpid_str }] } });
+  } });
+  const result = await api.runVisibilityProbe(childReply, [], api.createCancelToken());
+  assert.equal(result.kind, 'ok');
+  assert.deepEqual(pages, [1, 2]);
+});
+
+test('limited, repeated, short and malformed reply pages do not imply deletion', async () => {
+  for (const reason of ['limit', 'repeat', 'short', 'malformed']) {
+    let calls = 0;
+    const { api } = load({ fetch: async (url, opts) => {
+      assert.equal(opts.credentials, 'omit');
+      calls++;
+      const replies = reason === 'malformed' ? undefined : reason === 'short' && calls === 2 ? [] : [{ rpid: 1 }];
+      return Response.json({ code: 0, data: { page: { count: 12 }, replies } });
+    } });
+    api.settings.maxReplyPages = reason === 'limit' ? 1 : 8;
+    const token = api.createCancelToken();
+    const result = await api.runVisibilityProbe(childReply, [], token);
+    assert.equal(result.kind, 'incomplete', reason);
+    assert.equal((await api.confirmResultWithRetries(childReply, result, [], token)).confirmedAfterRetry, false);
+    assert.equal(calls, ['limit', 'malformed'].includes(reason) ? 1 : 2);
+  }
+});
+
+test('an incomplete signed-in scan after a complete guest scan stays inconclusive', async () => {
+  const { api } = load({ fetch: async (url, opts) => Response.json({ code: 0, data: {
+    page: { count: opts.credentials === 'omit' ? 1 : 15 }, replies: [{ rpid: 1 }],
+  } }) });
+  api.settings.maxReplyPages = 1;
+  const result = await api.runVisibilityProbe(childReply, [], api.createCancelToken());
+  assert.equal(result.kind, 'incomplete');
+});
+
+test('a complete guest scan still allows a logged-in-only match', async () => {
+  const { api } = load({ fetch: async (url, opts) => Response.json({ code: 0, data: {
+    page: { count: 1 }, replies: [{ rpid_str: opts.credentials === 'omit' ? '2' : childReply.rpid }],
+  } }) });
+  const result = await api.runVisibilityProbe(childReply, [], api.createCancelToken());
+  assert.equal(result.kind, 'shadow_ban');
+});

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B站直播预言
 // @namespace    https://space.bilibili.com/1937432404
-// @version      1.3.0
-// @description  在弹幕输入框上方添加简约预言图标，独立打开官方预言与参与历史；新标签页标出最新预言，并按今天和本机累计的历史显示硬币净收益。
+// @version      1.4.0
+// @description  在直播间弹幕工具区添加预言图标，独立打开官方预言与参与历史；新标签页标出最新预言，可按主播、题目和日期查询已结算明细与净收益。
 // @author       素晴
 // @homepageURL  https://github.com/yunnre060214-sudo/bilibili-userscripts
 // @supportURL   https://github.com/yunnre060214-sudo/bilibili-userscripts/issues
@@ -19,7 +19,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
 
   // The official H5 can read account data on desktop, but showConfirm/showToast
   // invoke an App bridge without a WEB/PC_ROOM fallback. Adapt only the UI SDK;
@@ -87,6 +87,7 @@
     let eventsBound = false;
     let accountSDK = null;
     let historyTask = null;
+    const archivePanels = new WeakMap();
     let ledger = { status: 'idle', uid: '', records: [], limited: false, archived: false, complete: false, startedAt: 0, fetchedAt: 0, signature: '', day: '', error: '' };
 
     function ensureRoot() {
@@ -455,8 +456,9 @@
       return `fp:${record.publishedMs}:${record.change}:${record.title || ''}:${record.anchor || ''}`;
     }
 
-    function sameMoment(left, right) {
-      return left.publishedMs === right.publishedMs && left.change === right.change && (left.title || '') === (right.title || '') && (left.anchor || '') === (right.anchor || '');
+    function settlementKey(record) {
+      // Use the same field lengths as the stored record when reconciling page and API copies.
+      return JSON.stringify([record.publishedMs, record.change, (record.title || '').slice(0, 80), (record.anchor || '').slice(0, 40)]);
     }
 
     function readStorage(key) {
@@ -542,14 +544,6 @@
         if (!record?.settled || record.change == null) continue;
         const key = recordKey(record);
         if (!key) continue;
-        if (key.startsWith('fp:')) {
-          const saved = Object.values(user.records).some(existing => !String(existing.id).startsWith('fp:') && sameMoment(existing, record));
-          if (saved) continue;
-        } else {
-          for (const [id, existing] of Object.entries(user.records)) {
-            if (id.startsWith('fp:') && sameMoment(existing, record)) delete user.records[id];
-          }
-        }
         const previous = user.records[key];
         user.records[key] = {
           id: key,
@@ -558,6 +552,17 @@
           title: (record.title || previous?.title || '').slice(0, 80),
           anchor: (record.anchor || previous?.anchor || '').slice(0, 40),
         };
+      }
+      // A page-only row has no ID. Once the same result has an official ID,
+      // keep that version. Distinct official IDs always remain separate.
+      const identified = new Set();
+      const provisional = [];
+      for (const record of Object.values(user.records)) {
+        if (record.id.startsWith('fp:')) provisional.push(record);
+        else identified.add(settlementKey(record));
+      }
+      for (const record of provisional) {
+        if (identified.has(settlementKey(record))) delete user.records[record.id];
       }
       trimArchive(user);
       if (!writeStorage(ARCHIVE_KEY, JSON.stringify(data))) return null;
@@ -615,7 +620,8 @@
         if (cursor) query.cursor = cursor;
         else if (pageNumber > 1) query.page = pageNumber;
         const data = await readHistoryPage(uid, query);
-        const list = Array.isArray(data.prophet_history) ? data.prophet_history : [];
+        if (!Array.isArray(data.prophet_history)) throw new Error('history missing list');
+        const list = data.prophet_history;
         let added = 0;
         for (const item of list) {
           const normalized = normalizeApiRecord(item);
@@ -654,7 +660,9 @@
       });
     }
 
-    function pageSettledRecords() {
+    function pageSettledRecords(uid, previous) {
+      // The SDK can switch accounts before Vue replaces the visible cards.
+      if (previous.uid && previous.uid !== uid) return [];
       return (domRecords()?.records || []).filter(record => record.settled && record.publishedMs != null);
     }
 
@@ -675,15 +683,19 @@
         const info = await accountSDK.getUserInfo();
         uid = positiveId(info?.uid ?? info?.mid) || '';
         if (!uid) throw new Error('history unsigned');
+        if (previous.uid && previous.uid !== uid) {
+          ledger = { ...previous, uid, records: [], status: 'loading', archived: false };
+          if (observing) annotatePredictions();
+        }
         const loaded = await fetchAllHistory(uid);
-        const archived = applyArchive(uid, [...loaded.records, ...pageSettledRecords()], { authoritative: true, limited: loaded.limited }, previous, signature, day, 'ready', '');
+        const archived = applyArchive(uid, [...loaded.records, ...pageSettledRecords(uid, previous)], { authoritative: true, limited: loaded.limited }, previous, signature, day, 'ready', '');
         if (!archived) {
           ledger = { status: 'ready', uid, records: loaded.records, archived: false, complete: !loaded.limited, limited: loaded.limited, startedAt: 0, fetchedAt: Date.now(), signature, day, error: '' };
         }
       } catch (error) {
         if (error?.message === 'stopped') return;
         const message = '暂时无法读取参与记录。';
-        const archived = uid ? applyArchive(uid, pageSettledRecords(), { authoritative: false, limited: true }, previous, signature, day, 'error', message) : false;
+        const archived = uid ? applyArchive(uid, pageSettledRecords(uid, previous), { authoritative: false, limited: true }, previous, signature, day, 'error', message) : false;
         if (!archived) {
           const sameUser = previous.uid === uid && uid;
           ledger = { ...previous, status: 'error', uid, records: sameUser ? previous.records : [], archived: sameUser ? previous.archived : false, fetchedAt: Date.now(), signature, day, error: message };
@@ -743,6 +755,113 @@
       return { today: { kind: 'loading' }, all: { kind: 'loading' }, historyLabel: '历史以来', note: '正在读取参与记录…' };
     }
 
+    function createArchivePanel(summary) {
+      const host = doc.createElement('div');
+      host.className = 'bili-prophecy-archive';
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = `<style>
+        :host { width: 100%; min-width: 0; font: 13px/1.6 system-ui, sans-serif; color: #334155; }
+        * { box-sizing: border-box; }
+        details { border-top: 1px solid #dde5ed; padding-top: 10px; }
+        summary { width: fit-content; cursor: pointer; color: #136c92; font-weight: 600; }
+        .tools, footer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+        input, select, button { font: inherit; color: inherit; background: white; border: 1px solid #c9d5e1; border-radius: 8px; padding: 5px 10px; }
+        input { min-width: 120px; flex: 1; }
+        button, select { cursor: pointer; }
+        button:disabled { opacity: .45; cursor: default; }
+        output { display: block; margin: 10px 0 4px; font-weight: 600; }
+        article { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 12px; border-top: 1px solid #e4e9ef; padding: 8px 0; }
+        article div { overflow-wrap: anywhere; }
+        small { display: block; color: #63758b; font-size: 12px; }
+        strong { font-variant-numeric: tabular-nums; }
+        .plus { color: #b8285c; } .minus { color: #a8431c; }
+        footer { justify-content: flex-end; }
+        [hidden] { display: none; }
+      </style>
+      <details><summary>查看结算明细</summary>
+        <div class="tools">
+          <input type="search" placeholder="搜索主播或题目" aria-label="搜索主播或题目">
+          <select aria-label="结算时间"><option value="0">全部时间</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+        </div>
+        <output aria-live="polite"></output><div class="entries"></div>
+        <footer><button type="button">上一页</button><span></span><button type="button">下一页</button></footer>
+      </details>`;
+      const details = root.querySelector('details');
+      const search = root.querySelector('input');
+      const period = root.querySelector('select');
+      const footer = root.querySelector('footer');
+      const [prev, next] = footer.querySelectorAll('button');
+      const pageSize = 10;
+      let index = 0, records, date;
+
+      function render() {
+        if (!details.open) return;
+        const query = search.value.trim().toLowerCase();
+        const now = new Date();
+        const days = Number(period.value);
+        const since = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1).getTime();
+        const filtered = records.filter(row =>
+          row.settled && (!days || (row.publishedMs != null && row.publishedMs >= since && row.publishedMs <= now.getTime())) &&
+          (!query || row.title.toLowerCase().includes(query) || row.anchor.toLowerCase().includes(query))
+        ).sort((a, b) => (b.publishedMs || 0) - (a.publishedMs || 0));
+        const total = coinFigure(sumCoins(filtered, () => true));
+        writeText(root.querySelector('output'), filtered.length
+          ? `共 ${filtered.length} 条 · 净收益 ${total.text}` : '没有符合条件的已结算记录');
+        const pages = Math.ceil(filtered.length / pageSize);
+        index = Math.max(0, Math.min(index, pages - 1));
+        const rows = filtered.slice(index * pageSize, (index + 1) * pageSize).map(row => {
+          const line = doc.createElement('article');
+          const description = doc.createElement('div');
+          description.textContent = row.title || '未记录题目';
+          const meta = doc.createElement('small');
+          meta.textContent = [row.publishedMs ? formatDay(row.publishedMs) : '结算时间未知', row.anchor].filter(Boolean).join(' · ');
+          const change = doc.createElement('strong');
+          change.className = row.change > 0 ? 'plus' : row.change < 0 ? 'minus' : '';
+          change.textContent = formatCoins(row.change);
+          description.append(meta);
+          line.append(description, change);
+          return line;
+        });
+        root.querySelector('.entries').replaceChildren(...rows);
+        footer.hidden = pages <= 1;
+        prev.disabled = index === 0;
+        next.disabled = index + 1 >= pages;
+        writeText(footer.querySelector('span'), pages ? `${index + 1} / ${pages}` : '');
+      }
+
+      details.addEventListener('toggle', render);
+      search.addEventListener('input', () => { index = 0; render(); });
+      period.addEventListener('change', () => { index = 0; render(); });
+      prev.addEventListener('click', () => { index--; render(); });
+      next.addEventListener('click', () => { index++; render(); });
+      summary.append(host);
+      return {
+        uid: ledger.uid, host,
+        update() {
+          if (records === ledger.records && date === ledger.day) return;
+          records = ledger.records;
+          date = ledger.day;
+          render();
+        },
+      };
+    }
+
+    function syncArchivePanel(summary) {
+      let panel = archivePanels.get(summary);
+      const available = ledger.uid && (ledger.status === 'ready' || ledger.archived) && ledger.records.some(row => row.settled);
+      if (panel && (!available || panel.uid !== ledger.uid || panel.host.parentNode !== summary)) {
+        panel.host.remove();
+        archivePanels.delete(summary);
+        panel = null;
+      }
+      if (!available) return;
+      if (!panel) {
+        panel = createArchivePanel(summary);
+        archivePanels.set(summary, panel);
+      }
+      panel.update();
+    }
+
     function renderNetSummary(cards) {
       const host = cards[0].parentElement;
       let summary = host.querySelector(':scope > .bili-prophecy-summary');
@@ -767,6 +886,7 @@
       writeText(allStat.querySelector('.bili-prophecy-summary-value'), all.text);
       if (allStat.dataset.biliSign !== all.sign) allStat.dataset.biliSign = all.sign;
       writeText(summary.querySelector('.bili-prophecy-summary-note'), view.note);
+      syncArchivePanel(summary);
     }
 
     function annotatePredictions() {
@@ -843,7 +963,7 @@
         html[data-bili-prophecy-desktop] .bili-prophecy-new { display: inline-flex; align-items: center; justify-content: center; height: 18px; margin-right: 8px; padding: 0 6px; border-radius: 999px; background: linear-gradient(115deg, #fb7299, #ff8aaf); color: #fff; font-size: 11px; font-weight: 700; line-height: 18px; vertical-align: 1px; }
         html[data-bili-prophecy-desktop] .content-prohets-box.bili-prophecy-latest,
         html[data-bili-prophecy-desktop] .item-content.bili-prophecy-latest { border-color: #f3b4c8; box-shadow: 0 8px 22px #fb72991a; }
-        html[data-bili-prophecy-desktop] .bili-prophecy-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 16px; padding: 14px 16px; border: 1px solid #e5e8ef; border-radius: 14px; background: linear-gradient(115deg, #fff7fa, #f7f8fc 46%, #f3fbfe); }
+        html[data-bili-prophecy-desktop] .bili-prophecy-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 16px; padding: 14px 16px; border: 1px solid #e5e8ef; border-radius: 14px; background: linear-gradient(115deg, #fff7fa, #f7f8fc 46%, #f3fbfe); }
         html[data-bili-prophecy-desktop] .bili-prophecy-stats { display: flex; flex-wrap: wrap; gap: 22px; min-width: 0; }
         html[data-bili-prophecy-desktop] .bili-prophecy-stat { min-width: 112px; }
         html[data-bili-prophecy-desktop] .bili-prophecy-summary-kicker { display: block; color: #63758b; font-size: 12px; font-weight: 650; }
@@ -1098,7 +1218,7 @@
 
   function syncEntryTheme() {
     if (!ui?.host.isConnected) return;
-    let node = ui.mountPoint.closest('.chat-control-panel')?.querySelector('.chat-input-ctnr') || ui.mountPoint;
+    let node = ui.themeInput || ui.mountPoint;
     let dark = false;
     while (node) {
       const rgba = getComputedStyle(node).backgroundColor.match(/[\d.]+/g)?.map(Number);
@@ -1113,7 +1233,7 @@
 
   function watchEntryTheme() {
     if (!ui?.host.isConnected || document.hidden) return;
-    const input = ui.mountPoint.closest('.chat-control-panel')?.querySelector('.chat-input-ctnr') || null;
+    const input = ui.panel.querySelector('.chat-input-ctnr');
     if (themeObserver && ui.themeInput === input) return;
     themeObserver?.disconnect();
     themeObserver = new MutationObserver(syncEntryTheme);
@@ -1126,16 +1246,26 @@
 
   function placeRoot() {
     if (!active || document.hidden || !ui || !state) return;
-    if (ui.host.isConnected && ui.host.parentNode === ui.mountPoint) { watchEntryTheme(); return; }
-    const toolbar = document.querySelector('#chat-control-panel-vm .control-panel-icon-row, .chat-control-panel .control-panel-icon-row');
-    if (!toolbar) return;
-    themeObserver?.disconnect();
-    themeObserver = null;
-    const left = toolbar.querySelector(':scope > .icon-left-part');
-    ui.mountPoint = left || toolbar;
-    ui.host.dataset.placement = left ? 'left' : 'toolbar';
-    if (left) left.append(ui.host);
-    else toolbar.prepend(ui.host);
+    const panel = document.getElementById('chat-control-panel-vm') || document.querySelector('.chat-control-panel');
+    const right = panel?.querySelector('.chat-main-row > .icon-right-part');
+    const toolbar = right ? null : panel?.querySelector('.control-panel-icon-row');
+    const left = toolbar?.querySelector(':scope > .icon-left-part');
+    const mountPoint = right || left || toolbar;
+    if (mountPoint !== ui.mountPoint || panel !== ui.panel) {
+      themeObserver?.disconnect();
+      themeObserver = null;
+      ui.panel = panel;
+      ui.mountPoint = mountPoint;
+    }
+    if (!mountPoint) { ui.host.remove(); return; }
+
+    const placement = right ? 'right' : left ? 'left' : 'toolbar';
+    if (ui.host.dataset.placement !== placement) ui.host.dataset.placement = placement;
+    if (right || left) {
+      if (mountPoint.lastElementChild !== ui.host) mountPoint.append(ui.host);
+    } else if (mountPoint.firstElementChild !== ui.host) {
+      mountPoint.prepend(ui.host);
+    }
     watchEntryTheme();
   }
 
@@ -1144,11 +1274,13 @@
     host.id = ROOT_ID;
     const shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = `<style>
-      :host { all: initial; display: inline-flex; flex: 0 0 auto; align-self: center; vertical-align: middle; width: 28px; height: 28px; margin-left: 4px; color-scheme: light dark; --entry-ink: #61666d; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      :host { all: initial; --entry-size: 28px; display: inline-flex; flex: 0 0 auto; align-self: center; vertical-align: middle; width: var(--entry-size); height: var(--entry-size); margin-inline-start: 4px; color-scheme: light dark; --entry-ink: #61666d; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
       :host([data-theme="dark"]) { --entry-ink: #b5bdc8; }
       :host([data-placement="toolbar"]) { float: left; }
+      :host([data-placement="right"]) { --entry-size: 24px; }
+      :host([data-placement="right"]) svg { width: 20px; height: 20px; }
       * { box-sizing: border-box; }
-      button { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 3px; border: 0; border-radius: 6px; color: var(--entry-ink); background: transparent; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background .15s, color .15s, transform .15s; }
+      button { display: inline-flex; align-items: center; justify-content: center; width: var(--entry-size); height: var(--entry-size); padding: 0; border: 0; border-radius: 6px; color: var(--entry-ink); background: transparent; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background .15s, color .15s, transform .15s; }
       svg { display: block; flex-shrink: 0; }
       button:hover:not(:disabled) { background: linear-gradient(135deg, #fb72991a, #ae9cdb1a 48%, #00aeec1a); }
       button:active:not(:disabled) { transform: scale(.94); }
@@ -1159,7 +1291,7 @@
       @media (prefers-reduced-motion: reduce) { button { transition: none; } }
     </style><button type="button" data-action="open" aria-label="在独立窗口打开直播预言">${icon('spark', 22)}</button>`;
     const button = shadow.querySelector('button');
-    ui = { host, button, mountPoint: null };
+    ui = { host, button, panel: null, mountPoint: null, themeInput: null };
     button.addEventListener('pointerenter', syncEntryTheme);
     button.addEventListener('focus', syncEntryTheme);
     button.addEventListener('click', event => {
@@ -1282,7 +1414,11 @@
   function start() {
     active = true;
     if (!document.hidden && !observer) {
-      observer = new MutationObserver(placeRoot);
+      observer = new MutationObserver(records => {
+        const panel = ui?.panel;
+        if (!ui || (panel?.isConnected && !records.some(record => panel.contains(record.target)))) return;
+        placeRoot();
+      });
       observer.observe(document, { childList: true, subtree: true });
     }
     syncRoute();

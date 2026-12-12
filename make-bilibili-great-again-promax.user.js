@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BiliForge
 // @namespace    https://space.bilibili.com/1937432404
-// @version      1.0.0
+// @version      1.1.0
 // @updateURL    https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/main/biliforge.user.js
 // @downloadURL  https://raw.githubusercontent.com/yunnre060214-sudo/bilibili-userscripts/main/biliforge.user.js
 // @description  Bilibili 体验优化，去广告，URL 清理，P2P CDN 控制，直播优化，文章复制修复
@@ -11,6 +11,7 @@
 // @grant        unsafeWindow
 // @grant        GM_addStyle
 // @grant        GM_notification
+// @grant        GM_registerMenuCommand
 // ==/UserScript==
 
 (function (W, D) {
@@ -1479,10 +1480,8 @@
 
             StyleManager.initVideoFit();
 
-            const saved = StorageManager.isTrue('MBGA_VIDEO_FIT');
-            D.body?.toggleAttribute('video-fit', saved);
-
             SafeDOM.ready(() => {
+                D.body?.toggleAttribute('video-fit', StorageManager.isTrue('MBGA_VIDEO_FIT'));
                 if (!this.observer) {
                     this.observer = SafeDOM.observeFor(
                         CONFIG.selectors.playerSettingLeft,
@@ -1593,7 +1592,8 @@
                     current = current.replace(CONFIG.live.smtcdnsPattern, '$1');
                 }
 
-                const shouldForceHighest = LiveFailureGuard.canAutoHigh()
+                const shouldForceHighest = LiveQualityController.desiredMode() === 'high'
+                    && LiveFailureGuard.canAutoHigh()
                     && (W.forceHighestQuality === true
                         || StorageManager.isTrue('forceHighestQuality'));
 
@@ -1703,6 +1703,13 @@
         operationId: 0,
         pageFocused: true,
         initTimer: null,
+        policy: 'focus',
+        policyKey: 'biliforge.live.qualityPolicy',
+        policies: Object.freeze({
+            focus: '失焦或隐藏时降画质',
+            visible: '仅标签页隐藏时降画质',
+            manual: '手动选择画质'
+        }),
 
         selectors: Object.freeze({
             qualityWrap: '.quality-wrap',
@@ -1710,8 +1717,8 @@
             activeQuality: '.quality-wrap .quality-item.active',
             refreshButton: Object.freeze([
                 '.bilibili-player-video-refresh, .video-refresh',
-                '[title*="刷新"]',
-                '[aria-label*="刷新"]'
+                '#live-player [title*="刷新"]',
+                '#live-player [aria-label*="刷新"]'
             ])
         }),
 
@@ -1748,25 +1755,62 @@
         initIntervalMs: 1000,
         initMaxAttempts: 120,
 
+        desiredMode() {
+            if (this.policy === 'manual') return null;
+            return D.hidden || (this.policy === 'focus' && !this.pageFocused) ? 'low' : 'high';
+        },
+
+        setPolicy(policy, save = true) {
+            if (!Object.hasOwn(this.policies, policy)) return;
+            this.policy = policy;
+            if (save) StorageManager.set(this.policyKey, policy);
+            this.operationId++;
+            this.pendingSelection = null;
+            this.switching = false;
+            this.lastAction = null;
+            this.startSelection();
+        },
+
         init() {
             if (this.initialized) return;
             this.initialized = true;
-
+            this.pageFocused = D.hasFocus?.() ?? true;
+            const saved = StorageManager.get(this.policyKey);
+            if (Object.hasOwn(this.policies, saved)) this.policy = saved;
+            if (typeof GM_registerMenuCommand === 'function' && W.top === W.self) {
+                for (const [key, label] of Object.entries(this.policies)) {
+                    GM_registerMenuCommand('BiliForge 直播 · ' + label, () => this.setPolicy(key));
+                }
+            }
+            W.addEventListener('storage', event => {
+                if (event.key === this.policyKey) this.setPolicy(event.newValue ?? 'focus', false);
+            });
             D.addEventListener('visibilitychange', () => {
-                if (D.hidden) this.handleHide();
-                else this.handleShow();
+                this.pageFocused = D.hasFocus?.() ?? this.pageFocused;
+                this.sync(true);
             });
 
             W.addEventListener('blur', () => {
                 this.pageFocused = false;
-                this.handleHide();
+                if (this.policy === 'focus') this.sync(false);
             });
 
             W.addEventListener('focus', () => {
                 this.pageFocused = true;
-                this.handleShow();
+                if (this.policy === 'focus') this.sync(true);
             });
 
+            this.startSelection();
+        },
+
+        startSelection() {
+            clearInterval(this.initTimer);
+            this.initTimer = null;
+            if (this.policy === 'manual') return;
+            this.ready = false;
+            this.ensureInit();
+            if (this.ready) return this.sync(false);
+            this.initAttempts = 0;
             this.initTimer = setInterval(() => {
                 this.initAttempts += 1;
                 this.ensureInit();
@@ -1780,9 +1824,6 @@
                     this.initTimer = null;
                 }
             }, this.initIntervalMs);
-
-            this.ensureInit();
-            if (this.ready) this.sync(false);
         },
 
         now() {
@@ -1798,7 +1839,9 @@
         },
 
         getItems() {
-            return SafeDOM.queryAll(this.selectors.qualityItems);
+            return SafeDOM.queryAll(this.selectors.qualityItems).filter(item =>
+                !item.disabled && !item.matches?.('[disabled], [aria-disabled="true"], .disabled, .is-disabled')
+            );
         },
 
         getCurrent() {
@@ -1826,12 +1869,8 @@
         readAttributeQn(el) {
             if (!el) return null;
 
-            if (el.dataset) {
-                for (const value of Object.values(el.dataset)) {
-                    const qn = this.parseKnownQn(value);
-                    if (qn) return qn;
-                }
-            }
+            const qn = this.parseKnownQn(el.dataset?.qn);
+            if (qn) return qn;
 
             if (typeof el.getAttribute === 'function') {
                 for (const attr of this.qualityAttrs) {
@@ -1847,7 +1886,7 @@
             const attrQn = this.readAttributeQn(el);
             if (attrQn) return attrQn;
 
-            const text = this.getElementText(el);
+            const text = this.getElementText(el).toUpperCase();
             const textQn = this.parseKnownQn(text);
             if (textQn) return textQn;
 
@@ -1892,7 +1931,8 @@
             return bestItem || items[0] || null;
         },
 
-        waitForItems(callback, retries = this.menuRetryCount) {
+        waitForItems(operation, callback, retries = this.menuRetryCount) {
+            if (operation !== this.operationId) return;
             const items = this.getItems();
 
             if (items.length > 0 || retries <= 0) {
@@ -1901,7 +1941,7 @@
             }
 
             setTimeout(
-                () => this.waitForItems(callback, retries - 1),
+                () => this.waitForItems(operation, callback, retries - 1),
                 this.menuRetryDelayMs
             );
         },
@@ -1941,14 +1981,12 @@
         },
 
         sync(refreshAfterSwitch) {
-            if (D.hidden || !this.pageFocused) {
-                this.switchToLow();
-            } else {
-                this.switchToHigh(refreshAfterSwitch);
-            }
+            const mode = this.desiredMode();
+            if (mode) this.selectQuality(mode, mode === 'high' && refreshAfterSwitch);
         },
 
         selectQuality(mode, refreshAfterSwitch) {
+            if (this.policy === 'manual') return;
             if (mode === 'high' && !LiveFailureGuard.canAutoHigh()) return;
 
             this.ensureInit();
@@ -1964,13 +2002,13 @@
             this.switching = true;
             this.markAction(mode);
 
-            if (!this.openMenu()) {
+            if (!this.getItems().length && !this.openMenu()) {
                 this.switching = false;
                 Logger.warn('live quality menu not found');
                 return;
             }
 
-            this.waitForItems((items) => {
+            this.waitForItems(currentOperation, (items) => {
                 if (currentOperation !== this.operationId) return;
 
                 if (this.pendingSelection) {
@@ -1998,7 +2036,8 @@
                     && (
                         target === active
                         || (targetQn && activeQn && targetQn === activeQn)
-                        || this.getElementText(target) === this.getElementText(active)
+                        || ((!targetQn || !activeQn) && this.getElementText(target)
+                            && this.getElementText(target) === this.getElementText(active))
                     )
                 );
 
@@ -2014,7 +2053,8 @@
 
                 if (target && !alreadySelected && refreshAfterSwitch) {
                     setTimeout(() => {
-                        if (currentOperation === this.operationId) {
+                        if (currentOperation === this.operationId && this.desiredMode() === 'high'
+                            && LiveFailureGuard.canAutoHigh()) {
                             this.clickPlayerRefresh();
                         }
                     }, 300);
@@ -2032,25 +2072,16 @@
             this.selectQuality('high', refreshAfterSwitch);
         },
 
-        handleHide() {
-            this.switchToLow();
-        },
-
-        handleShow() {
-            this.switchToHigh(true);
-        },
-
         suppressHigh() {
-            if (this.pendingSelection?.mode === 'high') {
-                this.pendingSelection = null;
-            }
-
+            this.pendingSelection = null;
             this.operationId += 1;
             this.switching = false;
+            this.lastAction = null;
+            if (this.desiredMode() === 'low') this.switchToLow();
         },
 
         onFailureRecovery() {
-            if (!Router.isLive() || D.hidden || !this.pageFocused) return;
+            if (!Router.isLive() || this.desiredMode() !== 'high') return;
             this.switchToHigh(false);
         }
     };
@@ -2081,7 +2112,7 @@
             this.started = true;
 
             const api = {
-                version: '1.0.0',
+                version: '1.1.0',
                 config: CONFIG,
                 hooks: HookManager,
                 live: Object.freeze({
